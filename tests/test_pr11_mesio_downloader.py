@@ -1524,13 +1524,17 @@ class TestPR11MesioDownloader(unittest.TestCase):
             content = f.read()
         self.assertIn('启动 mesio 录制进程 (pid=43210)', content)
         self.assertIn('INFO Closed segment path=', content)
-        self.assertNotIn('\x1b[32m', content)
+        self.assertNotIn('\x1b', content)
+        self.assertNotRegex(content, r'\x1b\[[0-9;?]*[ -/]*[@-~]')
         self.assertIn('mesio 录制进程退出 (returncode=0, segments_moved=1)', content)
 
-        # 验证超过阈值时轮转为 mesio.log.1
+        # 验证超过阈值时轮转为 mesio.log.1 且保留历史日志
         with patch.object(download_mod, '_MESIO_LOG_MAX_BYTES', 32):
             download_mod._write_mesio_log('[Test]anchor', '新轮转后的第一行日志')
         self.assertTrue(os.path.isfile('mesio.log.1'))
+        with open('mesio.log.1', 'r', encoding='utf-8') as f:
+            archived_content = f.read()
+        self.assertIn('启动 mesio 录制进程 (pid=43210)', archived_content)
         with open('mesio.log', 'r', encoding='utf-8') as f:
             rotated_content = f.read()
         self.assertIn('新轮转后的第一行日志', rotated_content)

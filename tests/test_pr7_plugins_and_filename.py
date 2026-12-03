@@ -460,7 +460,12 @@ class TestPR7Plugins(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await bili_orig.acheck_stream(is_check=False))
                 self.assertFalse(bili_orig._prefer_ffmpeg_for_segment_recheck)
 
-            # 4. bili_qn=0（最低画质）：仅 10000 原画时判定降级；拿到 80 流畅后切回 mesio
+            # 4. bili_qn=0（最低画质）：仅 10000 原画时判定降级；拿到 80 流畅或包含 80 的多画质 master playlist 时切回 mesio 并选中 80
+            stream_master_multi = {
+                10000: {'tx': {'url': {'host': 'https://h', 'base_url': '/1080m?', 'extra': 'e'}}},
+                250: {'tx': {'url': {'host': 'https://h', 'base_url': '/250m?', 'extra': 'e'}}},
+                80: {'tx': {'url': {'host': 'https://h', 'base_url': '/80m?', 'extra': 'e'}}},
+            }
             bili_zero = bilibili_mod.Bililive('up_zero', 'https://live.bilibili.com/23456')
             bili_zero.__dict__.update({
                 'downloader': 'mesio',
@@ -470,12 +475,17 @@ class TestPR7Plugins(unittest.IsolatedAsyncioTestCase):
             })
             with patch.object(bili_zero, 'update_wbi', new=AsyncMock()), \
                     patch.object(bili_zero, 'check_login_status', new=AsyncMock(return_value=1)), \
-                    patch.object(bili_zero, 'aget_stream', new=AsyncMock(side_effect=[stream_1080, stream_80])):
+                    patch.object(bili_zero, 'aget_stream', new=AsyncMock(side_effect=[stream_1080, stream_80, stream_master_multi])):
                 self.assertTrue(await bili_zero.acheck_stream(is_check=False))
                 self.assertTrue(bili_zero._prefer_ffmpeg_for_segment_recheck)
 
                 self.assertTrue(await bili_zero.acheck_stream(is_check=False))
                 self.assertFalse(bili_zero._prefer_ffmpeg_for_segment_recheck)
+                self.assertEqual(bili_zero.raw_stream_url, 'https://h/80?e')
+
+                self.assertTrue(await bili_zero.acheck_stream(is_check=False))
+                self.assertFalse(bili_zero._prefer_ffmpeg_for_segment_recheck)
+                self.assertEqual(bili_zero.raw_stream_url, 'https://h/80m?e')
 
             # 5. 已配置 downloader=ffmpeg 时不置位回退标志
             bili_ff = bilibili_mod.Bililive('up_ff', 'https://live.bilibili.com/23456')

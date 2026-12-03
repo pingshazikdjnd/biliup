@@ -55,15 +55,18 @@ def _write_mesio_log(plugin_msg: str, line: str, log_path: str = _MESIO_LOG_FILE
     if not clean_line.strip():
         return
     formatted = f"{datetime.now().isoformat(sep=' ', timespec='seconds')} {plugin_msg}[mesio]: {clean_line}\n"
+    formatted_bytes = formatted.encode('utf-8')
     try:
         with _MESIO_LOG_LOCK:
             try:
-                if os.path.exists(log_path) and os.path.getsize(log_path) >= _MESIO_LOG_MAX_BYTES:
-                    os.replace(log_path, f'{log_path}.1')
+                if os.path.exists(log_path):
+                    existing_size = os.path.getsize(log_path)
+                    if existing_size > 0 and existing_size + len(formatted_bytes) > _MESIO_LOG_MAX_BYTES:
+                        os.replace(log_path, f'{log_path}.1')
             except OSError:
                 pass
-            with open(log_path, 'a', encoding='utf-8') as f:
-                f.write(formatted)
+            with open(log_path, 'ab') as f:
+                f.write(formatted_bytes)
     except OSError as e:
         logger.debug(f"{plugin_msg}: 写入 {log_path} 失败: {e}")
 

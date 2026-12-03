@@ -50,6 +50,14 @@ class Bililive(DownloadBase):
         except (ValueError, TypeError):
             self.bili_wait_transcode_timeout = 120
 
+    def _select_target_qn(self, stream_urls: dict):
+        """根据期望画质选择实际目标画质键；bili_qn == 0 时选择当前可用的最低画质。"""
+        if self.bili_qn in stream_urls:
+            return self.bili_qn
+        if self.bili_qn == 0:
+            return min(stream_urls.keys())
+        return next(iter(stream_urls.keys()))
+
     def _is_quality_degraded(self, stream_urls: dict) -> bool:
         """复用转码画质判定逻辑：检测目标低画质是否未就绪（被迫降级录制原画等其他画质）。"""
         if not stream_urls:
@@ -57,8 +65,7 @@ class Bililive(DownloadBase):
         if self.bili_qn in TRANSCODE_QN_WHITELIST:
             return self.bili_qn not in stream_urls
         if self.bili_qn == 0:
-            actual_qn = next(iter(stream_urls.keys()))
-            return actual_qn >= 10000
+            return self._select_target_qn(stream_urls) >= 10000
         return False
 
     @property
@@ -268,19 +275,17 @@ class Bililive(DownloadBase):
                 logger.error(f"{self.plugin_msg}: 获取{self.bili_protocol}流失败")
                 return False
 
+        selected_qn = self._select_target_qn(stream_urls)
         if (bool(self.bili_transcode_fallback_ffmpeg)
                 and self.downloader in ('mesio', 'stream-gears')
                 and self._is_quality_degraded(stream_urls)):
-            actual_qn = next(iter(stream_urls.keys()))
             self._prefer_ffmpeg_for_segment_recheck = True
             logger.warning(
-                f"{self.plugin_msg}: 未获取到目标转码画质 {self.bili_qn}（当前实际画质 {actual_qn}），"
+                f"{self.plugin_msg}: 未获取到目标转码画质 {self.bili_qn}（当前实际画质 {selected_qn}），"
                 f"本段将优先回退 ffmpeg 录制，待分段结束后重新检测画质并切回 {self.downloader}。"
             )
 
-        target_quality_stream = stream_urls.get(
-            self.bili_qn, next(iter(stream_urls.values()))
-        )
+        target_quality_stream = stream_urls[selected_qn]
         stream_url = {}
         if self.bili_cdn is not None:
             for cdn in self.bili_cdn:

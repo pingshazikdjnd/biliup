@@ -1086,15 +1086,18 @@ async def websocket_logs(request):
 
     log_file = file_param
 
-    # 发送初始内容（最后50行完整日志）
+    # 发送初始内容（最后50行完整日志）；文件尚未生成时保持连接等待写入
+    file_exists = False
+    file_size = 0
+    last_observed_size = 0
+    file_id = (0, 0)
     try:
         last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
+        file_exists = True
         for line in last_lines:
             await ws.send_str(line)
     except FileNotFoundError:
-        await ws.send_str(f"日志文件 {log_file} 不存在")
-        await ws.close()
-        return ws
+        await ws.send_str(f"日志文件 {log_file} 尚未生成，正在等待写入...")
     except Exception as e:
         await ws.send_str(f"读取日志文件错误: {str(e)}")
         logger.exception(f"读取日志文件错误: {str(e)}")
@@ -1124,12 +1127,26 @@ async def websocket_logs(request):
                 logger.debug("WebSocket连接已关闭")
                 break
 
-            # 检查文件是否存在并获取元信息
+            # 检查文件是否存在并获取元信息（轮转瞬间或尚未创建时保持连接继续等待）
             try:
                 st = os.stat(log_file)
             except FileNotFoundError:
-                await ws.send_str(f"日志文件 {log_file} 不再存在")
-                break
+                if file_exists:
+                    file_exists = False
+                    file_size = 0
+                    last_observed_size = 0
+                    file_id = (0, 0)
+                continue
+
+            if not file_exists:
+                try:
+                    last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
+                except FileNotFoundError:
+                    continue
+                file_exists = True
+                for line in last_lines:
+                    await ws.send_str(line)
+                continue
 
             current_size = st.st_size
             current_id = (st.st_dev, st.st_ino)
@@ -1138,7 +1155,14 @@ async def websocket_logs(request):
             # 如果文件被截断或发生轮转替换，重新读取最后50行完整日志
             if file_replaced or current_size < last_observed_size or current_size < file_size:
                 await ws.send_str("日志文件被截断，重新加载...")
-                last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
+                try:
+                    last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
+                except FileNotFoundError:
+                    file_exists = False
+                    file_size = 0
+                    last_observed_size = 0
+                    file_id = (0, 0)
+                    continue
                 for line in last_lines:
                     await ws.send_str(line)
                 continue
@@ -1148,23 +1172,30 @@ async def websocket_logs(request):
             # 如果文件增长，按二进制逐块增量读取到最后一个换行符边界，避免多字节 UTF-8 半截写入报错
             if current_size > file_size:
                 lines_to_send = []
-                with open(log_file, 'rb') as f:
-                    f.seek(file_size)
-                    raw_data = f.read(WS_LOG_MAX_CHUNK_BYTES)
-                    last_newline = raw_data.rfind(b'\n')
-                    if last_newline != -1:
-                        consume_len = last_newline + 1
-                        f.seek(file_size + consume_len)
-                        file_size = f.tell()
-                        complete_bytes = raw_data[:consume_len]
-                        lines_to_send = complete_bytes.decode('utf-8', errors='replace').splitlines()
-                    elif len(raw_data) >= WS_LOG_MAX_CHUNK_BYTES:
-                        safe_len = _utf8_safe_prefix_len(raw_data)
-                        if safe_len == 0:
-                            safe_len = len(raw_data)
-                        f.seek(file_size + safe_len)
-                        file_size = f.tell()
-                        lines_to_send = [raw_data[:safe_len].decode('utf-8', errors='replace')]
+                try:
+                    with open(log_file, 'rb') as f:
+                        f.seek(file_size)
+                        raw_data = f.read(WS_LOG_MAX_CHUNK_BYTES)
+                        last_newline = raw_data.rfind(b'\n')
+                        if last_newline != -1:
+                            consume_len = last_newline + 1
+                            f.seek(file_size + consume_len)
+                            file_size = f.tell()
+                            complete_bytes = raw_data[:consume_len]
+                            lines_to_send = complete_bytes.decode('utf-8', errors='replace').splitlines()
+                        elif len(raw_data) >= WS_LOG_MAX_CHUNK_BYTES:
+                            safe_len = _utf8_safe_prefix_len(raw_data)
+                            if safe_len == 0:
+                                safe_len = len(raw_data)
+                            f.seek(file_size + safe_len)
+                            file_size = f.tell()
+                            lines_to_send = [raw_data[:safe_len].decode('utf-8', errors='replace')]
+                except FileNotFoundError:
+                    file_exists = False
+                    file_size = 0
+                    last_observed_size = 0
+                    file_id = (0, 0)
+                    continue
                 for line in lines_to_send:
                     await ws.send_str(line)
     except Exception as e:
