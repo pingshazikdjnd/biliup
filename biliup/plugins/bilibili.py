@@ -15,6 +15,7 @@ from ..engine.download import DownloadBase
 OFFICIAL_API = "https://api.live.bilibili.com"
 STREAM_NAME_REGEXP = r"/live-bvc/\d+/(live_[^/\.]+)"
 WBI_WEB_LOCATION = "444.8"
+TRANSCODE_QN_WHITELIST = {80, 150, 250, 400, 401}
 _BILIUP_PENALTY_STATE = {}  # 新增：全局状态机字典，用于记录各直播间的惩罚等级与拉流时间
 
 @Plugin.download(regexp=r'https?://(b23\.tv|live\.bilibili\.com)')
@@ -43,10 +44,29 @@ class Bililive(DownloadBase):
         self.bili_anonymous_origin = config.get('bili_anonymous_origin', False)
         self.bili_cdn_fallback = config.get('bili_cdn_fallback', False)
         self.bili_wait_transcode = config.get('bili_wait_transcode', False)
+        self.bili_transcode_fallback_ffmpeg = config.get('bili_transcode_fallback_ffmpeg', False)
         try:
             self.bili_wait_transcode_timeout = max(0, int(config.get('bili_wait_transcode_timeout', 120)))
         except (ValueError, TypeError):
             self.bili_wait_transcode_timeout = 120
+
+    def _select_target_qn(self, stream_urls: dict):
+        """根据期望画质选择实际目标画质键；bili_qn == 0 时选择当前可用的最低画质。"""
+        if self.bili_qn in stream_urls:
+            return self.bili_qn
+        if self.bili_qn == 0:
+            return min(stream_urls.keys())
+        return next(iter(stream_urls.keys()))
+
+    def _is_quality_degraded(self, stream_urls: dict) -> bool:
+        """复用转码画质判定逻辑：检测目标低画质是否未就绪（被迫降级录制原画等其他画质）。"""
+        if not stream_urls:
+            return False
+        if self.bili_qn in TRANSCODE_QN_WHITELIST:
+            return self.bili_qn not in stream_urls
+        if self.bili_qn == 0:
+            return self._select_target_qn(stream_urls) >= 10000
+        return False
 
     @property
     def bili_hls_timeout(self):
@@ -77,6 +97,7 @@ class Bililive(DownloadBase):
         self.__dict__.pop('bili_api_list', None)
 
     async def acheck_stream(self, is_check=False):
+        self._prefer_ffmpeg_for_segment_recheck = False
         try:
             self.bili_qn = int(25000 if self.bili_qn in (None, '') else self.bili_qn)
         except (ValueError, TypeError):
@@ -198,7 +219,6 @@ class Bililive(DownloadBase):
         # --- 等待转码流逻辑 (替换原第 154 行) ---
         start_wait_time = time.time()
         empty_retry_count = 0
-        transcode_qn_whitelist = {80, 150, 250, 400, 401}
 
         while True:
             stream_urls = await self.aget_stream(self.bili_qn, self.bili_protocol, special_type)
@@ -216,11 +236,10 @@ class Bililive(DownloadBase):
             # 2. 正常流：重置抖动计数器
             empty_retry_count = 0
 
-            # 3. 等待转码判定（四个条件全部满足才等待）
+            # 3. 等待转码判定（复用 _is_quality_degraded 判定）
             if (self.bili_wait_transcode
                     and is_new_live
-                    and self.bili_qn in transcode_qn_whitelist
-                    and self.bili_qn not in stream_urls):
+                    and self._is_quality_degraded(stream_urls)):
 
                 elapsed = time.time() - start_wait_time
                 if elapsed < self.bili_wait_transcode_timeout:
@@ -256,9 +275,17 @@ class Bililive(DownloadBase):
                 logger.error(f"{self.plugin_msg}: 获取{self.bili_protocol}流失败")
                 return False
 
-        target_quality_stream = stream_urls.get(
-            self.bili_qn, next(iter(stream_urls.values()))
-        )
+        selected_qn = self._select_target_qn(stream_urls)
+        if (bool(self.bili_transcode_fallback_ffmpeg)
+                and self.downloader in ('mesio', 'stream-gears')
+                and self._is_quality_degraded(stream_urls)):
+            self._prefer_ffmpeg_for_segment_recheck = True
+            logger.warning(
+                f"{self.plugin_msg}: 未获取到目标转码画质 {self.bili_qn}（当前实际画质 {selected_qn}），"
+                f"本段将优先回退 ffmpeg 录制，待分段结束后重新检测画质并切回 {self.downloader}。"
+            )
+
+        target_quality_stream = stream_urls[selected_qn]
         stream_url = {}
         if self.bili_cdn is not None:
             for cdn in self.bili_cdn:

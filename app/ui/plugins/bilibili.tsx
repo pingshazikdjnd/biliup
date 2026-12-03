@@ -31,8 +31,9 @@ const Bilibili: React.FC<Props> = props => {
             <div style={{ fontSize: '14px' }}>
               哔哩哔哩自选画质。默认原画。
               <br />
-              刚开播如果无选择的画质，会先录制原画， 后续视频分段时，如果下载插件为非
-              stream-gears，会切换到选择的画质。
+              刚开播如果无选择的画质，会先录制原画，后续视频分段时，如果下载插件为非
+              stream-gears / mesio，会切换到选择的画质；使用 mesio 或 stream-gears
+              时可开启下方的「未获取到目标画质时临时回退 ffmpeg」。
               <br />
               如果选择的画质没有提供，会使用次档画质中最接近的画质，免登录原画会使用最高画质。
             </div>
@@ -78,6 +79,15 @@ const Bilibili: React.FC<Props> = props => {
           placeholder="120"
           suffix="秒"
           style={{ width: '100%' }}
+          fieldStyle={{
+            alignSelf: 'stretch',
+            padding: 0,
+          }}
+        />
+        <Form.Switch
+          field="bili_transcode_fallback_ffmpeg"
+          extraText="开启后，当使用 mesio 或 stream-gears 录制且未获取到所选转码低画质（如蓝光/超清/高清/流畅/最低画质，含等待转码超时）时，当前分段将临时改用 ffmpeg 录制；分段完成后自动重新拉取直播链接，拿到目标画质后立即切回原下载器（未安装 FFmpeg 时保持原下载器）。"
+          label="未获取到目标画质时临时回退 ffmpeg（bili_transcode_fallback_ffmpeg）"
           fieldStyle={{
             alignSelf: 'stretch',
             padding: 0,

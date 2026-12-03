@@ -15,11 +15,12 @@ import { proxy } from '../lib/api-streamer'
 // 日志内容组件
 interface LogContentProps {
   logs: string[];
-  logContainerRef: React.RefObject<HTMLDivElement>;
   isLoading: boolean;
 }
 
-const LogContent = ({ logs, logContainerRef, isLoading }: LogContentProps) => {
+const LogContent = ({ logs, isLoading }: LogContentProps) => {
+  const logContainerRef = useRef<HTMLDivElement>(null)
+
   useEffect(() => {
     if (isLoading || logs.length === 0) return
     const container = logContainerRef.current
@@ -29,7 +30,7 @@ const LogContent = ({ logs, logContainerRef, isLoading }: LogContentProps) => {
     if (diff - container.clientHeight <= 50) {
       container.scrollTop = container.scrollHeight
     }
-  }, [logs, isLoading, logContainerRef])
+  }, [logs, isLoading])
 
   if (isLoading) {
     return (
@@ -74,7 +75,6 @@ export default function LogViewer() {
   const [isLoading, setIsLoading] = useState(true)
   const [activeTab, setActiveTab] = useState('ds_update')
   const wsRef = useRef<WebSocket | null>(null);
-  const logContainerRef = useRef<HTMLDivElement>(null)
 
   return (
     <AuthGuard>
@@ -89,14 +89,13 @@ export default function LogViewer() {
           activeTab={activeTab}
           setActiveTab={setActiveTab}
           wsRef={wsRef}
-          logContainerRef={logContainerRef}
         />
       </ProtectedLayout>
     </AuthGuard>
   )
 }
 
-function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoading, setIsLoading, activeTab, setActiveTab, wsRef, logContainerRef }: any) {
+function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoading, setIsLoading, activeTab, setActiveTab, wsRef }: any) {
   const { Header, Content } = Layout
 
   const connectWebSocket = () => {
@@ -288,13 +287,16 @@ function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoadin
             }
           >
             <TabPane tab="主程序运行日志" itemKey="ds_update">
-              <LogContent logs={logs} logContainerRef={logContainerRef} isLoading={isLoading} />
+              <LogContent logs={logs} isLoading={isLoading} />
             </TabPane>
             <TabPane tab="stream-gears下载日志" itemKey="download">
-              <LogContent logs={logs} logContainerRef={logContainerRef} isLoading={isLoading} />
+              <LogContent logs={logs} isLoading={isLoading} />
+            </TabPane>
+            <TabPane tab="mesio下载日志" itemKey="mesio">
+              <LogContent logs={logs} isLoading={isLoading} />
             </TabPane>
             <TabPane tab="biliup-rs上传日志" itemKey="upload">
-              <LogContent logs={logs} logContainerRef={logContainerRef} isLoading={isLoading} />
+              <LogContent logs={logs} isLoading={isLoading} />
             </TabPane>
           </Tabs>
         </Card>

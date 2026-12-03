@@ -385,6 +385,122 @@ class TestPR7Plugins(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bili.parse_master_m3u8(m3u8_no_qn), {})
 
+    async def test_bilibili_transcode_fallback_ffmpeg_lifecycle(self):
+        bilibili_mod._BILIUP_PENALTY_STATE.clear()
+        room_json = {
+            'code': 0,
+            'data': {
+                'room_info': {
+                    'live_status': 1,
+                    'cover': 'c',
+                    'title': 't',
+                    'room_id': 23456,
+                    'uid': 99,
+                    'live_start_time': 200,
+                    'special_type': 0,
+                }
+            }
+        }
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = room_json
+        fake_resp.raise_for_status = MagicMock()
+
+        stream_1080 = {10000: {'tx': {'url': {'host': 'https://h', 'base_url': '/1080?', 'extra': 'e'}}}}
+        stream_250 = {250: {'tx': {'url': {'host': 'https://h', 'base_url': '/250?', 'extra': 'e'}}}}
+        stream_80 = {80: {'tx': {'url': {'host': 'https://h', 'base_url': '/80?', 'extra': 'e'}}}}
+
+        with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=fake_resp)):
+            # 1. 开启 bili_transcode_fallback_ffmpeg + mesio + bili_qn=250：
+            #    首段仅原画 -> 置位回退 ffmpeg；下段拿到 250 -> 复位切回 mesio
+            bili = bilibili_mod.Bililive('up_fb', 'https://live.bilibili.com/23456')
+            bili.__dict__.update({
+                'downloader': 'mesio',
+                'bili_qn': 250,
+                'bili_protocol': 'stream',
+                'bili_wait_transcode': False,
+                'bili_transcode_fallback_ffmpeg': True,
+            })
+            with patch.object(bili, 'update_wbi', new=AsyncMock()), \
+                    patch.object(bili, 'check_login_status', new=AsyncMock(return_value=1)), \
+                    patch.object(bili, 'aget_stream', new=AsyncMock(side_effect=[stream_1080, stream_250])):
+                self.assertTrue(await bili.acheck_stream(is_check=False))
+                self.assertTrue(bili._prefer_ffmpeg_for_segment_recheck)
+                self.assertEqual(bili.raw_stream_url, 'https://h/1080?e')
+
+                self.assertTrue(await bili.acheck_stream(is_check=False))
+                self.assertFalse(bili._prefer_ffmpeg_for_segment_recheck)
+                self.assertEqual(bili.raw_stream_url, 'https://h/250?e')
+
+            # 2. 开关关闭时，即使降级也不触发回退
+            bili_off = bilibili_mod.Bililive('up_off', 'https://live.bilibili.com/23456')
+            bili_off.__dict__.update({
+                'downloader': 'mesio',
+                'bili_qn': 250,
+                'bili_protocol': 'stream',
+                'bili_transcode_fallback_ffmpeg': False,
+            })
+            with patch.object(bili_off, 'update_wbi', new=AsyncMock()), \
+                    patch.object(bili_off, 'check_login_status', new=AsyncMock(return_value=1)), \
+                    patch.object(bili_off, 'aget_stream', new=AsyncMock(return_value=stream_1080)):
+                self.assertTrue(await bili_off.acheck_stream(is_check=False))
+                self.assertFalse(bili_off._prefer_ffmpeg_for_segment_recheck)
+
+            # 3. 默认原画 (bili_qn=25000 / 10000) 返回 10000 不应误判降级
+            bili_orig = bilibili_mod.Bililive('up_orig', 'https://live.bilibili.com/23456')
+            bili_orig.__dict__.update({
+                'downloader': 'mesio',
+                'bili_qn': 25000,
+                'bili_protocol': 'stream',
+                'bili_transcode_fallback_ffmpeg': True,
+            })
+            with patch.object(bili_orig, 'update_wbi', new=AsyncMock()), \
+                    patch.object(bili_orig, 'check_login_status', new=AsyncMock(return_value=1)), \
+                    patch.object(bili_orig, 'aget_stream', new=AsyncMock(return_value=stream_1080)):
+                self.assertTrue(await bili_orig.acheck_stream(is_check=False))
+                self.assertFalse(bili_orig._prefer_ffmpeg_for_segment_recheck)
+
+            # 4. bili_qn=0（最低画质）：仅 10000 原画时判定降级；拿到 80 流畅或包含 80 的多画质 master playlist 时切回 mesio 并选中 80
+            stream_master_multi = {
+                10000: {'tx': {'url': {'host': 'https://h', 'base_url': '/1080m?', 'extra': 'e'}}},
+                250: {'tx': {'url': {'host': 'https://h', 'base_url': '/250m?', 'extra': 'e'}}},
+                80: {'tx': {'url': {'host': 'https://h', 'base_url': '/80m?', 'extra': 'e'}}},
+            }
+            bili_zero = bilibili_mod.Bililive('up_zero', 'https://live.bilibili.com/23456')
+            bili_zero.__dict__.update({
+                'downloader': 'mesio',
+                'bili_qn': 0,
+                'bili_protocol': 'stream',
+                'bili_transcode_fallback_ffmpeg': True,
+            })
+            with patch.object(bili_zero, 'update_wbi', new=AsyncMock()), \
+                    patch.object(bili_zero, 'check_login_status', new=AsyncMock(return_value=1)), \
+                    patch.object(bili_zero, 'aget_stream', new=AsyncMock(side_effect=[stream_1080, stream_80, stream_master_multi])):
+                self.assertTrue(await bili_zero.acheck_stream(is_check=False))
+                self.assertTrue(bili_zero._prefer_ffmpeg_for_segment_recheck)
+
+                self.assertTrue(await bili_zero.acheck_stream(is_check=False))
+                self.assertFalse(bili_zero._prefer_ffmpeg_for_segment_recheck)
+                self.assertEqual(bili_zero.raw_stream_url, 'https://h/80?e')
+
+                self.assertTrue(await bili_zero.acheck_stream(is_check=False))
+                self.assertFalse(bili_zero._prefer_ffmpeg_for_segment_recheck)
+                self.assertEqual(bili_zero.raw_stream_url, 'https://h/80m?e')
+
+            # 5. 已配置 downloader=ffmpeg 时不置位回退标志
+            bili_ff = bilibili_mod.Bililive('up_ff', 'https://live.bilibili.com/23456')
+            bili_ff.__dict__.update({
+                'downloader': 'ffmpeg',
+                'bili_qn': 250,
+                'bili_protocol': 'stream',
+                'bili_transcode_fallback_ffmpeg': True,
+            })
+            with patch.object(bili_ff, 'update_wbi', new=AsyncMock()), \
+                    patch.object(bili_ff, 'check_login_status', new=AsyncMock(return_value=1)), \
+                    patch.object(bili_ff, 'aget_stream', new=AsyncMock(return_value=stream_1080)):
+                self.assertTrue(await bili_ff.acheck_stream(is_check=False))
+                self.assertFalse(bili_ff._prefer_ffmpeg_for_segment_recheck)
+
     async def test_huya_none_cdn_empty_streams_and_missing_fallback_cdn(self):
         config.data['huya_cdn'] = None
         hy = huya_mod.Huya('hy', 'https://www.huya.com/12345')
