@@ -1487,6 +1487,100 @@ class TestPR11MesioDownloader(unittest.TestCase):
             db_files = db_mod.get_file_list(db, dl.database_row_id)
         self.assertEqual(db_files, ['hls_seg.ts', 'hls_seg.flv'])
 
+    def test_mesio_log_written_stripped_ansi_and_rotates(self):
+        dl = DummyMesioDownloader('log_anchor', 'https://live.example.com/log_room')
+        dl.database_row_id = 310
+        dl.filename_prefix = 'log_seg'
+        dl.raw_stream_url = 'http://live.example.com/stream.flv'
+
+        def fake_popen(cmd, **kwargs):
+            session_dir = _extract_session_dir(cmd)
+            seg0 = os.path.join(session_dir, 'seg_0.flv')
+            state = {'done': False}
+
+            def on_poll(proc, _poll_count):
+                if not state['done']:
+                    state['done'] = True
+                    with open(seg0, 'wb') as f:
+                        f.write(b'M' * 64)
+                    proc.stdout.push(f'\x1b[32mINFO\x1b[0m Closed segment path={seg0}\n'.encode('utf-8'))
+                    proc.stdout.push_eof()
+                    return 0
+                return 0
+
+            proc = FakePopenProcess(cmd, returncode=0, on_poll=on_poll)
+            proc.pid = 43210
+            return proc
+
+        with patch('biliup.engine.download._MESIO_POLL_INTERVAL', 0.02), \
+                patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_popen):
+            ret = dl.mesio_download('/usr/bin/mesio')
+
+        self._join_segment_threads(dl)
+        self.assertTrue(ret)
+        self.assertTrue(os.path.isfile('mesio.log'))
+        with open('mesio.log', 'r', encoding='utf-8') as f:
+            content = f.read()
+        self.assertIn('启动 mesio 录制进程 (pid=43210)', content)
+        self.assertIn('INFO Closed segment path=', content)
+        self.assertNotIn('\x1b[32m', content)
+        self.assertIn('mesio 录制进程退出 (returncode=0, segments_moved=1)', content)
+
+        # 验证超过阈值时轮转为 mesio.log.1
+        with patch.object(download_mod, '_MESIO_LOG_MAX_BYTES', 32):
+            download_mod._write_mesio_log('[Test]anchor', '新轮转后的第一行日志')
+        self.assertTrue(os.path.isfile('mesio.log.1'))
+        with open('mesio.log', 'r', encoding='utf-8') as f:
+            rotated_content = f.read()
+        self.assertIn('新轮转后的第一行日志', rotated_content)
+        self.assertNotIn('启动 mesio 录制进程', rotated_content)
+
+    def test_prefer_ffmpeg_for_segment_recheck_fallback_and_restore(self):
+        dl = DummyMesioDownloader('switch_anchor', 'https://live.example.com/switch')
+        dl.downloader = 'mesio'
+        dl.raw_stream_url = 'http://live.example.com/1080p.flv'
+
+        # 1. 目标画质未就绪且存在 ffmpeg -> 当前分段临时回退 ffmpeg，不改写 self.downloader
+        dl._prefer_ffmpeg_for_segment_recheck = True
+        with patch('biliup.engine.download.shutil.which', return_value='/usr/bin/ffmpeg'), \
+                patch.object(dl, 'ffmpeg_download', return_value=True) as mock_ff, \
+                patch.object(dl, 'mesio_download', return_value=True) as mock_mesio:
+            self.assertTrue(dl.download())
+            mock_ff.assert_called_once()
+            mock_mesio.assert_not_called()
+            self.assertEqual(dl.downloader, 'mesio')
+
+        # 2. 目标画质未就绪但未安装 ffmpeg -> 保持使用 mesio
+        dl._prefer_ffmpeg_for_segment_recheck = True
+        with patch('biliup.engine.download.shutil.which', return_value=None), \
+                patch('biliup.engine.download._resolve_mesio_binary', return_value='/usr/bin/mesio'), \
+                patch.object(dl, 'ffmpeg_download', return_value=True) as mock_ff, \
+                patch.object(dl, 'mesio_download', return_value=True) as mock_mesio:
+            self.assertTrue(dl.download())
+            mock_ff.assert_not_called()
+            mock_mesio.assert_called_once_with('/usr/bin/mesio')
+
+        # 3. 下一分段获取到目标画质（标志复位为 False）-> 自动切回 mesio
+        dl._prefer_ffmpeg_for_segment_recheck = False
+        with patch('biliup.engine.download.shutil.which', return_value='/usr/bin/ffmpeg'), \
+                patch('biliup.engine.download._resolve_mesio_binary', return_value='/usr/bin/mesio'), \
+                patch.object(dl, 'ffmpeg_download', return_value=True) as mock_ff, \
+                patch.object(dl, 'mesio_download', return_value=True) as mock_mesio:
+            self.assertTrue(dl.download())
+            mock_ff.assert_not_called()
+            mock_mesio.assert_called_once_with('/usr/bin/mesio')
+
+        # 4. stream-gears 同样支持降级临时回退 ffmpeg
+        dl.downloader = 'stream-gears'
+        dl._prefer_ffmpeg_for_segment_recheck = True
+        with patch('biliup.engine.download.shutil.which', return_value='/usr/bin/ffmpeg'), \
+                patch.object(dl, 'ffmpeg_download', return_value=True) as mock_ff, \
+                patch('biliup.engine.download.stream_gears_download') as mock_sg:
+            self.assertTrue(dl.download())
+            mock_ff.assert_called_once()
+            mock_sg.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

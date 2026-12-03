@@ -201,6 +201,30 @@ class TestPR8WebsocketLogs(unittest.IsolatedAsyncioTestCase):
 
                 await ws.close()
 
+    async def test_websocket_logs_mesio_log_allowed_and_streamed(self):
+        mesio_log_path = os.path.join(self._tmpdir.name, 'mesio.log')
+        with open(mesio_log_path, 'wb') as f:
+            f.write('2026-12-03 13:00:00 [Bililive]up[mesio]: 启动 mesio 录制进程\n'.encode('utf-8'))
+
+        app = await self._create_app(password=None)
+        async with TestClient(TestServer(app)) as client:
+            async with client.ws_connect('/ws/logs?file=mesio.log') as ws:
+                first = await asyncio.wait_for(ws.receive_str(), timeout=3)
+                self.assertIn('启动 mesio 录制进程', first)
+
+                with open(mesio_log_path, 'ab') as f:
+                    f.write('2026-12-03 13:00:05 [Bililive]up[mesio]: Closed segment path=seg_0.flv\n'.encode('utf-8'))
+                    f.flush()
+
+                second = await asyncio.wait_for(ws.receive_str(), timeout=3)
+                self.assertIn('Closed segment path=seg_0.flv', second)
+                await ws.close()
+
+            resp = await client.get('/static/mesio.log')
+            self.assertEqual(resp.status, 200)
+            body = await resp.text()
+            self.assertIn('Closed segment path=seg_0.flv', body)
+
 
 if __name__ == '__main__':
     unittest.main()

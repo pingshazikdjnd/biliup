@@ -293,6 +293,9 @@ function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoadin
             <TabPane tab="stream-gears下载日志" itemKey="download">
               <LogContent logs={logs} logContainerRef={logContainerRef} isLoading={isLoading} />
             </TabPane>
+            <TabPane tab="mesio下载日志" itemKey="mesio">
+              <LogContent logs={logs} logContainerRef={logContainerRef} isLoading={isLoading} />
+            </TabPane>
             <TabPane tab="biliup-rs上传日志" itemKey="upload">
               <LogContent logs={logs} logContainerRef={logContainerRef} isLoading={isLoading} />
             </TabPane>

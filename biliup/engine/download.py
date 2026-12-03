@@ -44,6 +44,28 @@ _MESIO_MEDIA_EXTENSIONS = ('.flv', '.ts', '.mp4', '.mkv', '.webm')
 _MESIO_CLOSED_SEGMENT_RE = re.compile(r'Closed segment path=(.+?)(?:\s+(?:tags|items|duration_secs|index|input)=|$)')
 _MESIO_SEG_INDEX_RE = re.compile(r'seg_(\d+)')
 _MESIO_POLL_INTERVAL = 2.0
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
+_MESIO_LOG_FILE = 'mesio.log'
+_MESIO_LOG_MAX_BYTES = 20 * 1024 * 1024
+_MESIO_LOG_LOCK = threading.Lock()
+
+
+def _write_mesio_log(plugin_msg: str, line: str, log_path: str = _MESIO_LOG_FILE) -> None:
+    clean_line = _ANSI_ESCAPE_RE.sub('', str(line)).rstrip('\r\n')
+    if not clean_line.strip():
+        return
+    formatted = f"{datetime.now().isoformat(sep=' ', timespec='seconds')} {plugin_msg}[mesio]: {clean_line}\n"
+    try:
+        with _MESIO_LOG_LOCK:
+            try:
+                if os.path.exists(log_path) and os.path.getsize(log_path) >= _MESIO_LOG_MAX_BYTES:
+                    os.replace(log_path, f'{log_path}.1')
+            except OSError:
+                pass
+            with open(log_path, 'a', encoding='utf-8') as f:
+                f.write(formatted)
+    except OSError as e:
+        logger.debug(f"{plugin_msg}: 写入 {log_path} 失败: {e}")
 
 
 def _parse_duration_to_seconds(duration_str: Optional[str]) -> Optional[int]:
@@ -398,6 +420,7 @@ class DownloadBase(ABC):
         self.downloader = config.get('downloader', 'stream-gears')
         self.mesio_path = config.get('mesio_path')
         self._mesio_soft_triggered = False
+        self._prefer_ffmpeg_for_segment_recheck = False
         # ffmpeg.exe -i  http://vfile1.grtn.cn/2018/1542/0254/3368/154202543368.ssm/154202543368.m3u8
         # -c copy -bsf:a aac_adtstoasc -movflags +faststart output.mp4
         self.raw_stream_url = None
@@ -498,6 +521,17 @@ class DownloadBase(ABC):
                 return self.ffmpeg_segment_download()
 
         parsed_url_path = urlparse(self.raw_stream_url).path
+        if getattr(self, '_prefer_ffmpeg_for_segment_recheck', False) and self.downloader in ('mesio', 'stream-gears'):
+            if shutil.which("ffmpeg"):
+                logger.info(
+                    f"{self.plugin_msg}: 当前分段因目标画质未就绪临时使用 ffmpeg 录制"
+                    f"（分段完成后自动重新检测画质并切回 {self.downloader}）"
+                )
+                return self.ffmpeg_download()
+            logger.warning(
+                f"{self.plugin_msg}: 目标画质未就绪希望临时回退 ffmpeg，但未安装 FFmpeg 或不存在于 PATH 内，继续使用 {self.downloader}"
+            )
+
         if self.downloader == 'mesio':
             mesio_bin = _resolve_mesio_binary(getattr(self, 'mesio_path', None))
             if mesio_bin:
@@ -821,6 +855,7 @@ class DownloadBase(ABC):
                     else:
                         line = str(raw_line).rstrip('\r\n')
                     logger.debug(f"{self.plugin_msg}[mesio]: {line}")
+                    _write_mesio_log(self.plugin_msg, line)
                     with log_lock:
                         recent_lines.append(line)
                     match = _MESIO_CLOSED_SEGMENT_RE.search(line)
@@ -937,6 +972,7 @@ class DownloadBase(ABC):
 
             if proc is not None:
                 proc_pid = getattr(proc, 'pid', None)
+                _write_mesio_log(self.plugin_msg, f"启动 mesio 录制进程 (pid={proc_pid})")
                 if isinstance(proc_pid, int) and not isinstance(proc_pid, bool) and proc_pid > 0:
                     session_meta['pid'] = proc_pid
                     try:
@@ -1044,6 +1080,11 @@ class DownloadBase(ABC):
 
         with log_lock:
             tail_log = '\n'.join(recent_lines)
+
+        _write_mesio_log(
+            self.plugin_msg,
+            f"mesio 录制进程退出 (returncode={proc.returncode}, segments_moved={segments_moved})",
+        )
 
         if proc.returncode == 2 and segments_moved == 0:
             logger.error(f"{self.plugin_msg}: mesio 参数不兼容或启动失败 (exit code 2)，最近日志:\n{tail_log}")

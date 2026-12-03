@@ -1078,7 +1078,7 @@ async def websocket_logs(request):
     file_param = request.query.get('file', 'ds_update.log')
 
     # 安全检查：限制只能查看特定的日志文件
-    allowed_files = ['ds_update.log', 'download.log', 'upload.log']
+    allowed_files = ['ds_update.log', 'download.log', 'mesio.log', 'upload.log']
     if file_param not in allowed_files:
         await ws.send_str(f"不允许访问请求的文件: {file_param}")
         await ws.close()
