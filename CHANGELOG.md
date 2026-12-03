@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.2.0
+
+### Minor Changes
+
+- feat: 新增 mesio 实时下载日志页签并支持 B 站转码未就绪临时回退 ffmpeg (#27)
+
 ## 1.1.0
 
 ### Minor Changes
