@@ -13,6 +13,7 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
     if (!isAuthenticated) {
+      setChecked(false);
       const auth = localStorage.getItem('auth');
       checkBasicAuth(auth).then(ok => {
         if (!active) return;

@@ -82,13 +82,26 @@ const TemplateModal: React.FC<TemplateModalProps> = ({ children, entity, onOk })
     setVisible(true)
   }
   const handleOk = async () => {
-    let values = await api.current?.validate()
+    let values: any
+    try {
+      values = await api.current?.validate()
+    } catch {
+      return
+    }
+    if (!values) return
+    const rawTimeRange = values?.time_range
+    const isValidTimeRange =
+      Array.isArray(rawTimeRange) &&
+      rawTimeRange.length === 2 &&
+      rawTimeRange.every((date: any) => date instanceof Date && !Number.isNaN(date.getTime()))
     values = {
       ...values,
       remark: values?.remark?.trim(),
       url: values?.url?.trim(),
       format: values?.format?.trim(),
-      time_range: JSON.stringify(values?.time_range?.map((date: Date) => date.toISOString())),
+      time_range: isValidTimeRange
+        ? JSON.stringify(rawTimeRange.map((date: Date) => date.toISOString()))
+        : null,
     }
     await onOk(values)
     setVisible(false)
@@ -118,14 +131,26 @@ const TemplateModal: React.FC<TemplateModalProps> = ({ children, entity, onOk })
   let initEntity = entity
   try {
     if (entity && entity.time_range && typeof entity.time_range === 'string') {
-      const tr: string[] = JSON.parse(entity.time_range)
-      initEntity = {
-        ...entity,
-        time_range: tr.map(t => new Date(t)),
+      const tr = JSON.parse(entity.time_range)
+      if (Array.isArray(tr) && tr.length === 2) {
+        const parsedDates = tr.map(t => new Date(t))
+        if (parsedDates.every(d => !Number.isNaN(d.getTime()))) {
+          initEntity = {
+            ...entity,
+            time_range: parsedDates,
+          }
+        } else {
+          initEntity = { ...entity, time_range: undefined }
+        }
+      } else {
+        initEntity = { ...entity, time_range: undefined }
       }
     }
   } catch (e) {
     console.error(e)
+    if (entity) {
+      initEntity = { ...entity, time_range: undefined }
+    }
   }
 
   return (

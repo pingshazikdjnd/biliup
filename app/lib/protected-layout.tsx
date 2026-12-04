@@ -21,18 +21,34 @@ import Image from 'next/image'
 import ThemeButton from '../ui/ThemeButton'
 import { useSystemTheme, useTheme } from './utils'
 import { useWindowSize } from 'react-use';
+import { useAuth } from './auth-context'
 import styles from '../page.module.css'
+
+function resolveSelectedKey(pathname: string): string {
+  const firstSegment = pathname.replace(/^\/+/, '').split('/')[0] || ''
+  if (!firstSegment) return 'home'
+  if (firstSegment === 'logviewer') return 'logViewer'
+  return firstSegment
+}
 
 export default function ProtectedLayout({ children }: { children: React.ReactNode }) {
   const { Sider } = SeLayout
   const pathname = usePathname()
-  let initOpenKeys: any = []
-  if (pathname.slice(1) === 'streamers' || pathname.slice(1) === 'history') {
-    initOpenKeys = ['manager']
-  }
+  const { logout } = useAuth()
+  const initialSelectedKey = resolveSelectedKey(pathname)
+  const initOpenKeys =
+    initialSelectedKey === 'streamers' || initialSelectedKey === 'history' ? ['manager'] : []
 
-  const [openKeys, setOpenKeys] = useState(initOpenKeys)
-  const [selectedKeys, setSelectedKeys] = useState<any>([pathname.slice(1)])
+  const [openKeys, setOpenKeys] = useState<string[]>(initOpenKeys)
+  const [selectedKeys, setSelectedKeys] = useState<any>([initialSelectedKey])
+
+  useEffect(() => {
+    const nextKey = resolveSelectedKey(pathname)
+    setSelectedKeys([nextKey])
+    if (nextKey === 'streamers' || nextKey === 'history') {
+      setOpenKeys(prev => (prev.includes('manager') ? prev : [...prev, 'manager']))
+    }
+  }, [pathname])
 
   const { width } = useWindowSize()
   const [isCollapsed, setIsCollapsed] = useState(width <= 640)
@@ -281,10 +297,7 @@ export default function ProtectedLayout({ children }: { children: React.ReactNod
             <ThemeButton mode={mode} setMode={setMode} systemTheme={systemTheme} />
             {typeof window !== 'undefined' && localStorage.getItem('auth') && (
               <Button
-                onClick={() => {
-                  localStorage.removeItem('auth');
-                  window.location.href = '/login';
-                }}
+                onClick={logout}
                 type="danger"
                 style={{ marginTop: '10px', width: '100%' }}
               >

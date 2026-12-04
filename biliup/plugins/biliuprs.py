@@ -25,7 +25,8 @@ class BiliWeb(UploadBase):
         if tags is None:
             tags = []
         else:
-            tags = [str(tag).format(streamer=self.data['name']) for tag in tags]
+            streamer_name = str(self.data.get('name', ''))
+            tags = [str(tag).replace('{streamer}', streamer_name) for tag in tags]
         self.lines = lines
         self.submit_api = submit_api
         self.threads = threads
@@ -84,7 +85,7 @@ class BiliWeb(UploadBase):
                 "tid": self.tid,
                 "tag": ','.join(self.tags),
                 "copyright": self.copyright,
-                "source": self.copyright_source if self.copyright_source else self.data["url"],
+                "source": self.copyright_source if self.copyright_source else (self.data.get("url") or ""),
                 "desc": self.desc,
                 "dynamic": self.dynamic,
                 "cover": self.cover_path if self.cover_path is not None else "",

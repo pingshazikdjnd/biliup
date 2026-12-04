@@ -45,8 +45,10 @@ def check_timerange(name):
         if not isinstance(time_range, (list, tuple)) or len(time_range) != 2:
             return True
 
-        start = datetime.fromisoformat(time_range[0].replace('Z', '+00:00')).time()
-        end   = datetime.fromisoformat(time_range[1].replace('Z', '+00:00')).time()
+        start_dt = datetime.fromisoformat(time_range[0].replace('Z', '+00:00'))
+        end_dt = datetime.fromisoformat(time_range[1].replace('Z', '+00:00'))
+        start = (start_dt.astimezone(timezone.utc) if start_dt.tzinfo is not None else start_dt).time()
+        end = (end_dt.astimezone(timezone.utc) if end_dt.tzinfo is not None else end_dt).time()
     except Exception as e:
         logger.error(f'parsing time range {e}')
         return True

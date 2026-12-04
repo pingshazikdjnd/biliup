@@ -128,14 +128,45 @@ class Config(UserDict):
 
     def save(self):
         if self.data.get('toml'):
+            import tempfile
             import tomli_w
-            with open('config.toml', 'rb') as stream:
-                old_data = tomllib.load(stream)
-                old_data["lines"] = self.data["lines"]
-                old_data["threads"] = self.data["threads"]
-                old_data["streamers"] = self.data["streamers"]
-            with open('config.toml', 'wb') as stream:
-                tomli_w.dump(old_data, stream)
+            target_path = os.path.realpath('config.toml') if os.path.islink('config.toml') else 'config.toml'
+            target_dir = os.path.dirname(target_path) or '.'
+            old_data = {}
+            if os.path.exists(target_path):
+                with open(target_path, 'rb') as stream:
+                    loaded = tomllib.load(stream)
+                    if isinstance(loaded, dict):
+                        old_data = loaded
+            for key in ("lines", "threads", "streamers"):
+                if key in self.data and self.data[key] is not None:
+                    old_data[key] = self.data[key]
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode='wb',
+                    dir=target_dir,
+                    prefix='.config.toml.',
+                    suffix='.tmp',
+                    delete=False,
+                ) as tmp:
+                    tmp_path = tmp.name
+                    tomli_w.dump(old_data, tmp)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                if os.path.exists(target_path):
+                    try:
+                        shutil.copymode(target_path, tmp_path)
+                    except OSError:
+                        pass
+                os.replace(tmp_path, target_path)
+            except Exception:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
         else:
             import tempfile
             import yaml
@@ -200,7 +231,7 @@ class Config(UserDict):
             new_name = f'{file}.backup.{datetime.now().strftime("%Y%m%d%H%M%S")}'
             logger.info(f"{file} 文件已存在，已将原文件重命名为 {new_name}")
             os.rename(file, new_name)
-        exclude_keys = ['PluginInfo', 'upload_filename', 'url_upload_count']
+        exclude_keys = ['PluginInfo', 'upload_filename', 'url_upload_count', 'file_upload_count', 'sync_downloader_map']
         temp = {k: v for k, v in self.data.items() if k not in exclude_keys}
         if self.data.get('yaml') or file.endswith(".yaml"):
             import yaml
@@ -208,9 +239,15 @@ class Config(UserDict):
                 yaml.dump(temp, stream, default_flow_style=False, allow_unicode=True)
         else:
             import tomli_w
+            def _strip_none_for_toml(obj):
+                if isinstance(obj, dict):
+                    return {k: _strip_none_for_toml(v) for k, v in obj.items() if v is not None}
+                if isinstance(obj, list):
+                    return [_strip_none_for_toml(item) for item in obj if item is not None]
+                return obj
             # print(config)
             with open(file, 'wb') as stream:
-                tomli_w.dump(temp, stream)
+                tomli_w.dump(_strip_none_for_toml(temp), stream)
         return file
 
 

@@ -38,6 +38,24 @@ def init(no_http, from_config):
     """初始化数据库"""
     first_run = not Path.cwd().joinpath("data/data.sqlite3").exists()
     if no_http and not first_run and from_config:
+        import sqlite3
+        engine.dispose()
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy = row[0] if row else 0
+            mode_row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+            journal_mode = str(mode_row[0]).lower() if mode_row else ""
+        finally:
+            conn.close()
+        wal_path = f'{DB_PATH}-wal'
+        if busy != 0 or journal_mode != 'delete' or os.path.exists(wal_path):
+            msg = (
+                f"无法安全备份旧数据库 {DB_PATH}：WAL checkpoint 未完成 "
+                f"(busy={busy}, journal_mode={journal_mode!r})，请先关闭占用数据库的进程后重试"
+            )
+            print(msg)
+            raise RuntimeError(msg)
         new_name = f'{DB_PATH}.backup'
         if os.path.exists(new_name):
             os.remove(new_name)
@@ -130,23 +148,25 @@ def add_stream_info(db: Session, name: str, url: str, date: time.struct_time) ->
 
 def delete_stream_info(db: Session, name: str) -> int:
     """根据 streamer 删除下载信息, 返回删除的行数, 若不存在则返回 0 """
-    result = db.execute(
-        delete(StreamerInfo).where(StreamerInfo.name == name))
+    target_ids = select(StreamerInfo.id).where(StreamerInfo.name == name)
+    db.execute(delete(FileList).where(FileList.streamer_info_id.in_(target_ids)))
+    result = db.execute(delete(StreamerInfo).where(StreamerInfo.name == name))
     db.commit()
-    # db.refresh(result)
     return result.rowcount
 
 
 def delete_stream_info_by_date(db: Session, name: str, date: time.struct_time) -> int:
     """根据 streamer 和开播时间删除下载信息, 返回删除的行数, 若不存在则返回 0 """
     start_datetime = struct_time_to_datetime(date)
-    stmt = delete(StreamerInfo).where(
+    date_cond = (
         (StreamerInfo.name == name),
         StreamerInfo.date.between(
             start_datetime - timedelta(minutes=1),
             start_datetime + timedelta(minutes=1)),
     )
-    result = db.execute(stmt)
+    target_ids = select(StreamerInfo.id).where(*date_cond)
+    db.execute(delete(FileList).where(FileList.streamer_info_id.in_(target_ids)))
+    result = db.execute(delete(StreamerInfo).where(*date_cond))
     db.commit()
     return result.rowcount
 
@@ -156,6 +176,9 @@ def update_cover_path(db: Session, database_row_id: int, live_cover_path: str):
     if not live_cover_path:
         live_cover_path = ""
     streamerinfo = db.scalar(select(StreamerInfo).where(StreamerInfo.id == database_row_id))
+    if streamerinfo is None:
+        logger.warning(f"update_cover_path: 未找到 StreamerInfo(id={database_row_id})")
+        return
     streamerinfo.live_cover_path = live_cover_path
     db.commit()
 
@@ -165,6 +188,9 @@ def update_room_title(db: Session, database_row_id: int, title: str):
     if not title:
         title = ""
     streamerinfo = db.get(StreamerInfo, database_row_id)
+    if streamerinfo is None:
+        logger.warning(f"update_room_title: 未找到 StreamerInfo(id={database_row_id})")
+        return
     streamerinfo.title = title
     db.commit()
 
@@ -172,6 +198,9 @@ def update_room_title(db: Session, database_row_id: int, title: str):
 def update_file_list(db: Session, database_row_id: int, file_name: str) -> int:
     """向视频文件列表中添加文件名"""
     streamer_info = db.get(StreamerInfo, database_row_id)
+    if streamer_info is None:
+        logger.warning(f"update_file_list: 未找到 StreamerInfo(id={database_row_id})，跳过登记 {file_name}")
+        return 0
     file_list = FileList(file=file_name, streamer_info_id=streamer_info.id)
     db.add(file_list)
     db.commit()
@@ -195,8 +224,10 @@ def update_file_list(db: Session, database_row_id: int, file_name: str) -> int:
 
 def get_file_list(db: Session, database_row_id: int) -> List[str]:
     """获取视频文件列表"""
-    file_list = db.get(StreamerInfo, database_row_id).filelist
-    return [file.file for file in file_list]
+    streamer_info = db.get(StreamerInfo, database_row_id)
+    if streamer_info is None:
+        return []
+    return [file.file for file in streamer_info.filelist]
 
 
 def migrate_via_alembic():

@@ -92,15 +92,21 @@ const UserList: React.FC<UserListProps> = ({ onCancel, visible }) => {
     }
   }
   const handleOk = async () => {
-    let values = await api.current?.validate()
-    await addUser(values?.value)
+    if (value !== 1) return
+    let values: any
+    try {
+      values = await api.current?.validate()
+    } catch {
+      return
+    }
+    if (!values?.value) return
+    await addUser(values.value)
   }
   const handleCancel = () => {
     setVisible(false)
-    console.log('Cancel button clicked')
   }
   const handleAfterClose = () => {
-    console.log('After Close callback executed')
+    setValue(undefined)
   }
   const updateList = async (id: number) => {
     try {
@@ -117,26 +123,9 @@ const UserList: React.FC<UserListProps> = ({ onCancel, visible }) => {
     }
   }
   const api = useRef<FormApi>()
-  const [value, setValue] = useState()
-  const [panel, setPanel] = useState(<></>)
+  const [value, setValue] = useState<number | undefined>(undefined)
   const onChange = (e: any) => {
     setValue(e.target.value)
-    if (e.target.value === 2) {
-      setPanel(<QRcode onSuccess={addUser} />)
-    }
-    if (e.target.value === 1) {
-      setPanel(
-        <Form getFormApi={formApi => (api.current = formApi)}>
-          <Form.Input
-            field="value"
-            label="Cookie路径"
-            trigger="blur"
-            placeholder="cookies.json"
-            rules={[{ required: true }]}
-          />
-        </Form>
-      )
-    }
   }
   return (
     <SideSheet
@@ -190,7 +179,7 @@ const UserList: React.FC<UserListProps> = ({ onCancel, visible }) => {
         onCancel={handleCancel}
         closeOnEsc={true}
         confirmLoading={confirmLoading}
-        okButtonProps={{ disabled: value === 2 }}
+        okButtonProps={{ disabled: value !== 1 }}
         bodyStyle={{
           overflow: 'auto',
           maxHeight: 'calc(100vh - 320px)',
@@ -204,7 +193,20 @@ const UserList: React.FC<UserListProps> = ({ onCancel, visible }) => {
             <Radio value={2}>扫码登录</Radio>
           </RadioGroup>
         </Row>
-        <Row>{panel}</Row>
+        <Row>
+          {value === 1 && (
+            <Form getFormApi={formApi => (api.current = formApi)}>
+              <Form.Input
+                field="value"
+                label="Cookie路径"
+                trigger="blur"
+                placeholder="cookies.json"
+                rules={[{ required: true }]}
+              />
+            </Form>
+          )}
+          {value === 2 && modalVisible && <QRcode onSuccess={addUser} />}
+        </Row>
       </Modal>
     </SideSheet>
   )

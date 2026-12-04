@@ -103,6 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (required) {
         router.push('/login');
       } else {
+        setIsAuthenticated(true);
         router.push('/');
       }
     });

@@ -50,10 +50,12 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
   const { typeTree, isError, isLoading } = useTypeTree()
   const { seasons, isLoading: seasonsLoading } = useSeasons(values.user_cookie)
   const seasonOptions = useMemo(() => {
-    const list = seasons?.map(s => ({
-      value: s.section_id,
-      label: s.title,
-    })) ?? []
+    const list = seasons
+      ?.filter(s => s.section_id !== null && s.section_id !== undefined)
+      .map(s => ({
+        value: s.section_id,
+        label: s.title,
+      })) ?? []
     // 如果有已保存的 section_id 但选项列表里没有匹配项（正在加载中），
     // 添加一个临时选项保证回显
     if (values.section_id && !list.find(item => item.value === values.section_id)) {
@@ -231,6 +233,9 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
           label={{ text: '投稿账号' }}
           style={{ width: 176 }}
           optionList={list}
+          onChange={() => {
+            formApi.setValue('section_id', undefined)
+          }}
         />
       </Section>
       <Section text={'基本设置'}>

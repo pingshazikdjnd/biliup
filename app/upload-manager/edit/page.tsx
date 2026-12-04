@@ -29,7 +29,7 @@ const Edit = () => {
     fetcher
   )
   const router = useRouter()
-  const { typeTree, isError } = useTypeTree()
+  const { typeTree, isError: typeTreeError, isLoading: typeTreeLoading } = useTypeTree()
   const api = useRef<FormApi>()
   const [labelPosition, setLabelPosition] = useState<'top' | 'left' | 'inset'>('inset')
   useEffect(() => {
@@ -44,17 +44,25 @@ const Edit = () => {
     return () => unRegister()
   }, [])
 
-  if (error || isError) return <div>{error?.message}</div>
-  if (isLoading) return <div>Loading...</div>
-  if (!data || !typeTree) return null
+  useEffect(() => {
+    if (typeTreeError) {
+      Notification.warning({
+        title: '获取投稿分区失败',
+        content: '可能是当前账号 Cookie 已失效，您仍可先更换有效投稿账号并保存模板。',
+        duration: 5,
+      })
+    }
+  }, [typeTreeError])
+
+  if (error) return <div style={{ padding: 24 }}>加载模板失败：{error?.message || String(error)}</div>
+  if (isLoading || (typeTreeLoading && !typeTreeError)) return <div style={{ padding: 24 }}>Loading...</div>
+  if (!data) return null
+  const parentTid = typeTree?.find((tt: BiliType) => {
+    return tt.children?.some(ct => ct.id === data?.tid)
+  })?.value
   let uploadStreamers = {
     ...data,
-    tid: [
-      typeTree.find((tt: BiliType) => {
-        return tt.children.some(ct => ct.id === data?.tid)
-      })?.value,
-      data.tid,
-    ],
+    tid: parentTid !== undefined ? [parentTid, data.tid] : (data.tid ? [data.tid] : undefined),
     sound: (data.dolby === 1 ? ['dolby'] : []).concat(data.hires === 1 ? ['hires'] : []),
     interaction: (data.up_close_danmu === 1 ? ['up_close_danmu'] : [])
       .concat(data.up_close_reply === 1 ? ['up_close_reply'] : [])
@@ -78,7 +86,9 @@ const Edit = () => {
                 copyright: values?.copyright,
                 id: values?.id,
                 copyright_source: values?.copyright_source ?? '',
-                tid: values?.tid?.[1],
+                tid: Array.isArray(values?.tid)
+                  ? (values.tid[1] ?? values.tid[0] ?? data.tid)
+                  : (values?.tid ?? data.tid),
                 cover_path: values?.cover_path ?? '',
                 title: values?.title ?? '',
                 description: values?.description ?? '',

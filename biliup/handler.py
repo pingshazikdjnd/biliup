@@ -509,6 +509,7 @@ def process_upload(stream_info):
 
             # 上传webhook部分
             expt = None
+            webhook_failed = False
             try:
                 UploadBase.reset_last_claimed_videos()
                 res_files = upload(stream_info, target_files=[item.video for item in file_list])
@@ -593,8 +594,10 @@ def process_upload(stream_info):
                                 ).text
                                 logger.info(f"{name}发送webhook： {res}")
                                 if res != "success":
+                                    webhook_failed = True
                                     logger.warning(f"{name} webhook 返回非 success: {res}")
                             except Exception as wh_err:
+                                webhook_failed = True
                                 logger.error(f"{name} 发送webhook失败: {wh_err}")
                  
         else:
@@ -609,7 +612,10 @@ def process_upload(stream_info):
             )
 
         if filelist:
-            uploaded(name, stream_info.get('live_cover_path'), filelist)
+            if not webhook_failed:
+                uploaded(name, stream_info.get('live_cover_path'), filelist)
+            else:
+                logger.warning(f"{name} webhook 未返回 success，保留本地文件以便后续处理")
     except Exception:
         logger.exception(f"上传错误: {name}")
     finally:
@@ -638,43 +644,67 @@ def uploaded(name, live_cover_path, data: List):
             UploadBase.remove_file(live_cover_path)
         return UploadBase.remove_filelist(data)
 
+    if len(post_processor) == 0:
+        # 空列表显式表示不执行清理，保留本地文件
+        return
+
     file_list = []
     for i in data:
         file_list.append(i.video)
         if i.danmaku is not None:
             file_list.append(i.danmaku)
 
-    for post_processor in post_processor:
-        if  ( # 兼容新WEB字段
-                isinstance(post_processor, str)
-                and
-                post_processor == 'rm'
-            ) or (
-                isinstance(post_processor, dict)
-                and
-                post_processor.get('rm')
-            ):
+    has_file_action = False
+    for item in post_processor:
+        if (
+            (isinstance(item, str) and item == 'rm')
+            or (isinstance(item, dict) and (item.get('rm') or item.get('mv') or item.get('run')))
+        ):
+            has_file_action = True
+            break
+
+    if not has_file_action:
+        # 仅配置了 webhook 等非文件处置后处理时，沿用默认清理避免重复上传同一文件
+        if live_cover_path is not None:
+            UploadBase.remove_file(live_cover_path)
+        return UploadBase.remove_filelist(data)
+
+    for item in post_processor:
+        if (  # 兼容新WEB字段
+            isinstance(item, str)
+            and item == 'rm'
+        ) or (
+            isinstance(item, dict)
+            and item.get('rm')
+        ):
             # 删除封面
             if live_cover_path is not None:
                 UploadBase.remove_file(live_cover_path)
             UploadBase.remove_filelist(data)
             continue
-        if post_processor.get('mv'):
+        if not isinstance(item, dict):
+            continue
+        if item.get('mv'):
+            new_file_list = []
             for file in file_list:
                 path = Path(file)
-                dest = Path(post_processor['mv'])
+                dest = Path(item['mv'])
                 if not dest.is_dir():
                     dest.mkdir(parents=True, exist_ok=True)
                 try:
-                    shutil.move(path, dest / path.name)
+                    moved = shutil.move(str(path), str(dest))
                 except Exception as e:
                     logger.exception(e)
+                    new_file_list.append(file)
                     continue
-                logger.info(f"move to {(dest / path.name).absolute()}")
-        if post_processor.get('run'):
+                moved_path = Path(moved)
+                new_file_list.append(str(moved_path))
+                logger.info(f"move to {moved_path.absolute()}")
+            file_list = new_file_list
+        if item.get('run'):
             try:
                 process_output = subprocess.check_output(
-                    post_processor['run'], shell=True,
+                    item['run'], shell=True,
                     input=reduce(lambda x, y: x + str(Path(y).absolute()) + '\n', file_list, ''),
                     stderr=subprocess.STDOUT, text=True)
                 logger.info(process_output.rstrip())

@@ -10,32 +10,37 @@ interface PlayerConfig {
   width?: string
 }
 
-function playFlv(video: HTMLVideoElement, url: string, art: Artplayer) {
-  if (mpegts.isSupported()) {
-    if (art.flv) {
-      art.flv.destroy()
-      art.flv = null
-    }
-
-    const flv = mpegts.createPlayer({
-      type: 'flv',
-      url: url,
-    })
-
-    art.flv = flv
-    art.on('destroy', () => {
+function createMpegtsHandler(streamType: 'flv' | 'mpegts') {
+  return function playMpegts(video: HTMLVideoElement, url: string, art: Artplayer) {
+    if (mpegts.isSupported()) {
       if (art.flv) {
         art.flv.destroy()
         art.flv = null
       }
-    })
 
-    flv.attachMediaElement(video)
-    flv.load()
-  } else {
-    art.notice.show = 'Unsupported playback format: flv'
+      const player = mpegts.createPlayer({
+        type: streamType,
+        url: url,
+      })
+
+      art.flv = player
+      art.on('destroy', () => {
+        if (art.flv) {
+          art.flv.destroy()
+          art.flv = null
+        }
+      })
+
+      player.attachMediaElement(video)
+      player.load()
+    } else {
+      art.notice.show = `Unsupported playback format: ${streamType}`
+    }
   }
 }
+
+const playFlv = createMpegtsHandler('flv')
+const playMpegts = createMpegtsHandler('mpegts')
 
 const Players: React.FC<PlayerConfig> = ({ url, height = '100%', width = '100%' }) => {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -58,6 +63,20 @@ const Players: React.FC<PlayerConfig> = ({ url, height = '100%', width = '100%' 
           type: 'flv',
           customType: {
             flv: playFlv,
+          },
+          autoSize: true,
+          fullscreen: true,
+          fullscreenWeb: true,
+          autoOrientation: true,
+          plugins: [],
+        })
+      } else if (cleanPath.endsWith('.ts')) {
+        playerRef.current = new Artplayer({
+          container: containerRef.current,
+          url,
+          type: 'mpegts',
+          customType: {
+            mpegts: playMpegts,
           },
           autoSize: true,
           fullscreen: true,

@@ -16,7 +16,7 @@ import shutil
 import copy
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator, Dict, List, Callable, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 from datetime import datetime, timezone
 
 import psutil
@@ -496,9 +496,11 @@ class DownloadBase(ABC):
                     return False
 
         # 检查房间名
-        keywords = config['streamers'].get(self.fname, {}).get('excluded_keywords')
+        keywords = config.get('streamers', {}).get(self.fname, {}).get('excluded_keywords')
+        if keywords is None:
+            keywords = getattr(self, 'excluded_keywords', None)
         if self.room_title and keywords:
-            if any(k.strip() in self.room_title for k in keywords):
+            if any(kw in self.room_title for k in keywords if (kw := str(k).strip())):
                 return False
 
         # 检查时间范围
@@ -518,7 +520,7 @@ class DownloadBase(ABC):
         if self.is_download:
             if not shutil.which("ffmpeg"):
                 logger.error("未安装 FFMpeg 或不存在于 PATH 内")
-                logger.info("Current user's PATH is:" + os.getenv("PATH"))
+                logger.info("Current user's PATH is:" + (os.getenv("PATH") or ""))
                 return False
             else:
                 return self.ffmpeg_segment_download()
@@ -544,7 +546,7 @@ class DownloadBase(ABC):
         if self.downloader != 'stream-gears':
             if not shutil.which("ffmpeg"):
                 logger.error("未安装 FFMpeg 或不存在于 PATH 内，本次下载使用 stream-gears")
-                logger.info("Current user's PATH is:" + os.getenv("PATH"))
+                logger.info("Current user's PATH is:" + (os.getenv("PATH") or ""))
             else:
                 # 同步下载上传器
                 if self.downloader == 'sync-downloader':
@@ -589,7 +591,7 @@ class DownloadBase(ABC):
         output_args = [
             '-bsf:a', 'aac_adtstoasc'
         ]
-        input_args += ['-headers', ''.join('%s: %s\r\n' % x for x in self.fake_headers.items()),
+        input_args += ['-headers', ''.join('%s: %s\r\n' % x for x in self.stream_headers.items()),
                        '-rw_timeout', '20000000']
         if '.m3u8' in urlparse(self.raw_stream_url).path:
             input_args += ['-max_reload', '1000']
@@ -710,6 +712,11 @@ class DownloadBase(ABC):
                     f'{fmt_file_name}.{self.suffix}.part']
             with subprocess.Popen(args, stdin=subprocess.DEVNULL if not streamlink_proc else streamlink_proc.stdout,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+                if streamlink_proc and streamlink_proc.stdout:
+                    try:
+                        streamlink_proc.stdout.close()
+                    except Exception:
+                        pass
                 for line in iter(proc.stdout.readline, b''):  # b'\n'-separated lines
                     decode_line = line.rstrip().decode(errors='ignore')
                     print(decode_line)
@@ -733,10 +740,19 @@ class DownloadBase(ABC):
         finally:
             try:
                 if streamlink_proc:
+                    if streamlink_proc.stdout:
+                        try:
+                            streamlink_proc.stdout.close()
+                        except Exception:
+                            pass
                     streamlink_proc.terminate()
                     streamlink_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 streamlink_proc.kill()
+                try:
+                    streamlink_proc.wait(timeout=5)
+                except Exception:
+                    pass
             except:
                 logger.exception(f'terminate {self.fname} failed')
 
@@ -1287,23 +1303,28 @@ class DownloadBase(ABC):
                     pass
             else:
                 response = await client.get(url, headers=request_headers)
-            if response.status_code not in (301, 302):
+            if response.status_code not in (301, 302, 303, 307, 308):
                 response.raise_for_status()
             return response
 
         try:
             if '.m3u8' in url:
                 r = await __client_get(url)
+                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get('Location'):
+                    url = urljoin(url, r.headers['Location'])
+                    logger.info(f'{self.plugin_msg}: stream url: {url}')
+                    r = await __client_get(url)
+                effective_url = str(getattr(r, 'url', None) or url)
                 import m3u8
-                m3u8_obj = m3u8.loads(r.text)
-                if m3u8_obj.is_variant:
-                    url = m3u8_obj.playlists[0].uri
+                m3u8_obj = m3u8.loads(r.text, uri=effective_url)
+                if m3u8_obj.is_variant and m3u8_obj.playlists:
+                    url = urljoin(effective_url, m3u8_obj.playlists[0].uri)
                     logger.info(f'{self.plugin_msg}: stream url: {url}')
                     r = await __client_get(url)
             else:  # 处理 Flv
                 r = await __client_get(url, stream=True)
                 if r.headers.get('Location'):
-                    url = r.headers['Location']
+                    url = urljoin(url, r.headers['Location'])
                     # logger.info(f'{self.plugin_msg}: stream url: {url}')
                     # url = self.replace_url(url)
                     logger.info(f'{self.plugin_msg}: stream url: {url}')
@@ -1327,13 +1348,28 @@ class DownloadBase(ABC):
         filename = get_valid_filename(filename)
         if is_fmt:
             file_time = time.time()
-            while True:
+            last_fmt = None
+            fmt_file_name = filename
+            for _ in range(60):
                 fmt_file_name = time.strftime(filename.encode("unicode-escape").decode(),
                                               time.localtime(file_time)).encode().decode("unicode-escape")
-                if os.path.exists(f"{fmt_file_name}.{self.suffix}"):
-                    file_time += 1
-                else:
+                if not (
+                    os.path.exists(f"{fmt_file_name}.{self.suffix}")
+                    or os.path.exists(f"{fmt_file_name}.{self.suffix}.part")
+                ):
                     return fmt_file_name
+                if fmt_file_name == last_fmt:
+                    break
+                last_fmt = fmt_file_name
+                file_time += 1
+            base_fmt = last_fmt or fmt_file_name
+            for idx in itertools.count(1):
+                candidate = f"{base_fmt}_p{idx:03d}"
+                if not (
+                    os.path.exists(f"{candidate}.{self.suffix}")
+                    or os.path.exists(f"{candidate}.{self.suffix}.part")
+                ):
+                    return candidate
         else:
             return filename
 
@@ -1460,7 +1496,8 @@ def get_duration(segment_time_str, time_range_str):
         time_range = json.loads(time_range_str)
         if not isinstance(time_range, (list, tuple)) or len(time_range) != 2:
             return segment_time_str
-        end_time = datetime.fromisoformat(time_range[1].replace('Z', '+00:00')).time()
+        end_dt = datetime.fromisoformat(time_range[1].replace('Z', '+00:00'))
+        end_time = (end_dt.astimezone(timezone.utc) if end_dt.tzinfo is not None else end_dt).time()
     except Exception as e:
         return segment_time_str
 
@@ -1470,14 +1507,18 @@ def get_duration(segment_time_str, time_range_str):
 
     # 计算到结束时间的秒数
     diff = end_sec - now_sec if end_sec >= now_sec else (24 * 3600 - now_sec + end_sec)
+    if diff <= 0:
+        diff = 1
 
-    try:
-        h, m, s = map(int, segment_time_str.split(':'))
-        segment_sec = h * 3600 + m * 60 + s
-    except Exception:
-        return segment_time_str
+    segment_sec = None
+    if isinstance(segment_time_str, str) and segment_time_str.strip():
+        try:
+            h, m, s = map(int, segment_time_str.strip().split(':'))
+            segment_sec = h * 3600 + m * 60 + s
+        except Exception:
+            segment_sec = None
 
-    if diff > segment_sec:
+    if segment_sec is not None and segment_sec > 0 and diff > segment_sec:
         return segment_time_str
 
     hours = diff // 3600

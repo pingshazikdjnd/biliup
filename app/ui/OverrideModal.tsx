@@ -186,7 +186,12 @@ const OverrideModalContent: React.FC<OverrideModalContentProps> = ({
   })
 
   const handleOk = async () => {
-    let values = await api.current?.validate()
+    let values: any
+    try {
+      values = await api.current?.validate()
+    } catch {
+      return
+    }
 
     if (values) {
       const nextValues = { ...values }

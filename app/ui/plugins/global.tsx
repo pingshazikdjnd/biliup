@@ -1,11 +1,12 @@
 'use client'
 import React, { useEffect } from 'react'
 import styles from '../../styles/dashboard.module.scss'
-import { Form, Select, Space, useFormApi } from '@douyinfe/semi-ui'
+import { Form, Select, Space, useFormState } from '@douyinfe/semi-ui'
 import { IconUpload, IconDownload } from '@douyinfe/semi-icons'
 
 const Global: React.FC = () => {
-  const formApi = useFormApi()
+  const formState = useFormState()
+  const isSyncDownloader = formState.values?.downloader === 'sync-downloader'
 
   return (
     <>
@@ -63,49 +64,51 @@ const Global: React.FC = () => {
           <Select.Option value="ytarchive">ytarchive（仅适用于 Youtube Live）</Select.Option>
           <Select.Option value="mesio">mesio（FLV/HLS 实时时间戳修复，需自行安装 mesio）</Select.Option>
         </Form.Select>
-        {formApi.getValue('downloader') === 'sync-downloader' ? (
-          <>
-            <Form.Input
-              field="sync_save_dir"
-              label="边录边传额外保存本地目录（sync_save_dir）"
-              placeholder=""
-              style={{ width: '100%' }}
-              fieldStyle={{
-                alignSelf: 'stretch',
-                padding: 0,
-              }}
-              showClear={true}
-              disabled={formApi.getValue('downloader') === 'sync-downloader' ? false : true}
-              rules={[
-                {
-                  pattern: /^[^*|?"<>]*$/,
-                  message: '路径中不能包含Windows不允许的字符 * | ? " < >',
-                },
-                {
-                  pattern: /^(?![a-zA-Z]：).*$/,
-                  message: '以字母开头时，第二个字符不能是中文冒号',
-                },
-                {
-                  pattern: /^[^:]*$|^[a-zA-Z]:[\/\\][^:]*$/,
-                  message: '冒号只能出现在第二个字符位置，且后面必须连接斜杠',
-                },
-                {
-                  pattern: /^(?!.*?\.{3,})(?!.*?\.{2}(?![\/\\])).*$/,
-                  message: '点号最多只能连续出现两次，且后面必须连接斜杠',
-                },
-                {
-                  pattern: /^(?!.*\/\\)(?!.*\\\/).*$/,
-                  message: '不允许连接正反斜杠',
-                },
-                {
-                  pattern: /^(?!.*([\\]{3,}|[\/]{2,})).*$/,
-                  message: '反斜杠最多只能连续出现两次，正斜杠最多只能连续出现一次',
-                },
-              ]}
-              stopValidateWithError={true}
-            />
-          </>
-        ) : null}
+        <div style={{ display: isSyncDownloader ? 'block' : 'none', width: '100%' }}>
+          <Form.Input
+            field="sync_save_dir"
+            label="边录边传额外保存本地目录（sync_save_dir）"
+            placeholder=""
+            style={{ width: '100%' }}
+            fieldStyle={{
+              alignSelf: 'stretch',
+              padding: 0,
+            }}
+            showClear={true}
+            disabled={!isSyncDownloader}
+            rules={
+              isSyncDownloader
+                ? [
+                    {
+                      pattern: /^[^*|?"<>]*$/,
+                      message: '路径中不能包含Windows不允许的字符 * | ? " < >',
+                    },
+                    {
+                      pattern: /^(?![a-zA-Z]：).*$/,
+                      message: '以字母开头时，第二个字符不能是中文冒号',
+                    },
+                    {
+                      pattern: /^[^:]*$|^[a-zA-Z]:[\/\\][^:]*$/,
+                      message: '冒号只能出现在第二个字符位置，且后面必须连接斜杠',
+                    },
+                    {
+                      pattern: /^(?!.*?\.{3,})(?!.*?\.{2}(?![\/\\])).*$/,
+                      message: '点号最多只能连续出现两次，且后面必须连接斜杠',
+                    },
+                    {
+                      pattern: /^(?!.*\/\\)(?!.*\\\/).*$/,
+                      message: '不允许连接正反斜杠',
+                    },
+                    {
+                      pattern: /^(?!.*([\\]{3,}|[\/]{2,})).*$/,
+                      message: '反斜杠最多只能连续出现两次，正斜杠最多只能连续出现一次',
+                    },
+                  ]
+                : []
+            }
+            stopValidateWithError={true}
+          />
+        </div>
         <Form.Input
           field="mesio_path"
           label="mesio 可执行文件路径（mesio_path）"
@@ -354,24 +357,6 @@ const Global: React.FC = () => {
           <Form.Select.Option value="app">安卓APP（app）</Form.Select.Option>
           <Form.Select.Option value="b-cut-android">BCut安卓APP（b-cut-android）</Form.Select.Option>
           <Form.Select.Option value="web">网页（web）</Form.Select.Option>
-        </Form.Select>
-        <Form.Select
-          field="uploader"
-          label="上传插件（uploader）"
-          extraText="全局默认上传插件选择。"
-          placeholder="biliup-rs"
-          noLabel={true}
-          style={{ width: '100%', display: 'none' }}
-          fieldStyle={{
-            alignSelf: 'stretch',
-            padding: 0,
-          }}
-          showClear={true}
-          initValue="Noop"
-        >
-          <Form.Select.Option value="bili_web">bili_web</Form.Select.Option>
-          <Form.Select.Option value="biliup-rs">biliup-rs</Form.Select.Option>
-          <Form.Select.Option value="Noop">Noop（即不上传，但会执行后处理）</Form.Select.Option>
         </Form.Select>
         <Form.Select
           field="lines"
