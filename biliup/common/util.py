@@ -24,17 +24,23 @@ DEFAULT_TIMEOUT = httpx.Timeout(
 )
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_CONNECTION_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=100)
+_SAFE_RETRY_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS', 'TRACE'})
+logger = logging.getLogger('biliup')
 
 
 class _RetryingAsyncClient(httpx.AsyncClient):
     async def send(self, request, *args, **kwargs):
         max_retries = max(0, int(DEFAULT_MAX_RETRIES))
+        method = str(getattr(request, 'method', 'GET') or 'GET').upper()
         for attempt in range(max_retries + 1):
             try:
                 return await super().send(request, *args, **kwargs)
-            except (httpx.ConnectTimeout, httpx.ConnectError):
-                if attempt >= max_retries:
+            except (httpx.ConnectTimeout, httpx.ConnectError) as e:
+                exc_req = getattr(e, '_request', None)
+                redirected = exc_req is not None and exc_req is not request
+                if (redirected and method not in _SAFE_RETRY_METHODS) or attempt >= max_retries:
                     raise
+                logger.warning(f'HTTP 建连失败 ({method} {request.url})，第 {attempt + 1}/{max_retries} 次重试: {e!r}')
                 await asyncio.sleep(0.5 * (attempt + 1))
 
 
@@ -46,7 +52,6 @@ client = _RetryingAsyncClient(
     verify=_ssl_context
 )
 loop = asyncio.get_running_loop()
-logger = logging.getLogger('biliup')
 
 
 def check_timerange(name):

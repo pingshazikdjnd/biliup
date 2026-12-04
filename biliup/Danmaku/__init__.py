@@ -57,6 +57,7 @@ class DanmakuClient(IDanmakuClient):
         self.__record_task: Optional[asyncio.Task] = None
         self.__print_task: Optional[asyncio.Task] = None
         self.__loop: Optional[asyncio.AbstractEventLoop] = None
+        self.__stopped = False
 
         if 'http://' == url[:7] or 'https://' == url[:8]:
             self.__url = url
@@ -155,6 +156,7 @@ class DanmakuClient(IDanmakuClient):
             fmt_file_name = time.strftime(self.__file_name.encode("unicode-escape").decode()).encode().decode(
                 "unicode-escape") + '.xml'
             msg_i = 0
+            pending_save_callback = None
 
             # 设置弹幕自动保存时间
             last_save_time = int(start_time)
@@ -190,8 +192,7 @@ class DanmakuClient(IDanmakuClient):
                                     f"{DanmakuClient.__name__}:{self.__url}: 更名 {fmt_file_name} 为 {m['file_name']}失败")
                             fmt_file_name = m['file_name']
 
-                        if callable(m.get('callback')):
-                            m['callback']()
+                        pending_save_callback = m.get('callback')
                         break
                     elif msg_type == "stop":
                         try:
@@ -285,8 +286,11 @@ class DanmakuClient(IDanmakuClient):
                 # 发生异常(被取消)时写入 避免丢失未写入
                 logger.debug(f'{DanmakuClient.__name__}:{self.__url}:弹幕保底写入')
                 write_file(fmt_file_name)
+                if callable(pending_save_callback):
+                    pending_save_callback()
 
     def start(self):
+        self.__stopped = False
         init_event = threading.Event()
 
         async def __init():
@@ -338,6 +342,7 @@ class DanmakuClient(IDanmakuClient):
                 logger.warning(f"{DanmakuClient.__name__}:{self.__url}: 弹幕保存超时 ({file_name})")
 
     def stop(self):
+        self.__stopped = True
         record_task = self.__record_task
         loop = self.__loop
         dm_queue = self.__dm_queue
@@ -358,6 +363,11 @@ class DanmakuClient(IDanmakuClient):
                 )
             except RuntimeError:
                 pass
+        elif record_task is not None and not record_task.done() and loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(record_task.cancel)
+            except RuntimeError:
+                pass
 
     async def __run(self, init_event: Optional[threading.Event] = None):
         try:
@@ -366,9 +376,11 @@ class DanmakuClient(IDanmakuClient):
             self.__print_task = asyncio.create_task(self.__print_danmaku())
             if init_event is not None:
                 init_event.set()
-            while True:
+            while not self.__stopped:
                 danmaku_tasks = []
                 try:
+                    if self.__stopped:
+                        break
                     await self.__init_ws()
                     danmaku_tasks = [asyncio.create_task(self.__heartbeats()),
                                      asyncio.create_task(self.__fetch_danmaku())]

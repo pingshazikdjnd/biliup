@@ -85,6 +85,21 @@ def _parse_duration_to_seconds(duration_str: Optional[str]) -> Optional[int]:
     return total_seconds if total_seconds > 0 else None
 
 
+def _parse_recheck_duration_seconds(duration_str: Optional[str]) -> Optional[int]:
+    parsed = _parse_duration_to_seconds(duration_str)
+    if parsed is not None:
+        return parsed
+    if isinstance(duration_str, (int, float)) and not isinstance(duration_str, bool):
+        sec = int(duration_str)
+        return sec if sec > 0 else None
+    if isinstance(duration_str, str):
+        stripped = duration_str.strip()
+        if stripped.isascii() and stripped.isdigit():
+            sec = int(stripped)
+            return sec if sec > 0 else None
+    return None
+
+
 def _resolve_mesio_binary(mesio_path: Optional[str]) -> Optional[str]:
     if isinstance(mesio_path, str):
         candidate = mesio_path.strip()
@@ -713,12 +728,12 @@ class DownloadBase(ABC):
                     raw_recheck_seg = config.get('bili_transcode_recheck_segment_time')
                     recheck_seg = raw_recheck_seg.strip() if isinstance(raw_recheck_seg, str) else raw_recheck_seg
                     recheck_seg = recheck_seg or '00:10:00'
-                    recheck_sec = _parse_duration_to_seconds(recheck_seg)
-                    seg_sec = _parse_duration_to_seconds(self.segment_time)
+                    recheck_sec = _parse_recheck_duration_seconds(recheck_seg)
+                    seg_sec = _parse_recheck_duration_seconds(self.segment_time)
                     if recheck_sec is not None and (seg_sec is None or recheck_sec < seg_sec):
                         effective_segment_time = recheck_seg
-            self._last_effective_segment_sec = _parse_duration_to_seconds(effective_segment_time)
             duration = get_duration(effective_segment_time, self.time_range)
+            self._last_effective_segment_sec = _parse_recheck_duration_seconds(duration)
             if duration:
                 output_args += ['-to', duration]
             if self.file_size:

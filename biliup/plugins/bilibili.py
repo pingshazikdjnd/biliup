@@ -114,12 +114,20 @@ class Bililive(DownloadBase):
         if "b23.tv" in self.url:
             try:
                 resp = await client.get(self.url, follow_redirects=False)
+                if resp.status_code in {429, 500, 502, 503, 504}:
+                    logger.warning(f"{self.plugin_msg}: 短链解析返回瞬态状态码 {resp.status_code}，等待重试")
+                    self._retryable_failure = True
+                    return False
                 if resp.status_code not in {301, 302}:
                     raise Exception("不支持的链接")
                 url = str(resp.next_request.url)
                 if "live.bilibili" not in url:
                     raise Exception("不支持的链接")
                 self.url = url
+            except (httpx.TimeoutException, httpx.NetworkError, TimeoutError, ConnectionError) as e:
+                logger.error(f"{self.plugin_msg}: {e}")
+                self._retryable_failure = True
+                return False
             except Exception as e:
                 logger.error(f"{self.plugin_msg}: {e}")
                 return False
@@ -177,7 +185,7 @@ class Bililive(DownloadBase):
             return False
         data = room_info.get('data')
         room_data = data.get('room_info') if isinstance(data, dict) else None
-        if not isinstance(room_data, dict):
+        if not isinstance(room_data, dict) or room_data.get('live_status') is None:
             logger.error(f"{self.plugin_msg}: getInfoByRoom 返回异常数据结构: {room_info}")
             self._retryable_failure = True
             return False
@@ -483,8 +491,12 @@ class Bililive(DownloadBase):
             logger.info(f"{self.plugin_msg}: 处于 Level 2 探测期，强行激活官方 API 重新探测")
         # =============================================================================
 
-        target_protocol = 'http_hls' if protocol == 'hls_fmp4' else 'http_stream'
-        target_format = 'fmp4' if protocol == 'hls_fmp4' else 'flv'
+        if protocol == 'hls_fmp4':
+            target_protocol, target_format = 'http_hls', 'fmp4'
+        elif protocol == 'hls_ts':
+            target_protocol, target_format = 'http_hls', 'ts'
+        else:
+            target_protocol, target_format = 'http_stream', 'flv'
 
         for api in api_list:  # 修改：遍历重排后的 api_list
             play_info = await self.get_play_info(api, qn)
@@ -516,8 +528,34 @@ class Bililive(DownloadBase):
                             continue
                         for parsed_qn, cdn_map in parsed.items():
                             target_cdns = merged_streams.setdefault(parsed_qn, {})
+                            existing_unnamed_urls = {
+                                (
+                                    item['url']['host'],
+                                    item['url']['base_url'],
+                                    item['url']['extra'],
+                                )
+                                for key, item in target_cdns.items()
+                                if key.startswith('cdn_')
+                            }
                             for cdn_name, cdn_info in cdn_map.items():
-                                target_cdns.setdefault(cdn_name, cdn_info)
+                                extra = cdn_info.get('url', {}).get('extra', '')
+                                if match1(extra, r'cdn=([^&]+)'):
+                                    target_cdns.setdefault(cdn_name, cdn_info)
+                                else:
+                                    endpoint = (
+                                        cdn_info['url']['host'],
+                                        cdn_info['url']['base_url'],
+                                        extra,
+                                    )
+                                    if endpoint in existing_unnamed_urls:
+                                        continue
+                                    dedup_key = cdn_name
+                                    suffix_idx = 0
+                                    while dedup_key in target_cdns:
+                                        suffix_idx += 1
+                                        dedup_key = f'cdn_{suffix_idx}'
+                                    target_cdns[dedup_key] = cdn_info
+                                    existing_unnamed_urls.add(endpoint)
                     # fmp4 可能没有原画
                     if protocol == 'hls_fmp4' and qn in {10000, 25000} and qn not in merged_streams:
                         continue
@@ -606,14 +644,21 @@ class Bililive(DownloadBase):
             }
         elif isinstance(args[0], dict):
             streams = {}
-            current_qn = args[0]['current_qn']
-            base_url = args[0]['base_url']
+            current_qn = args[0].get('current_qn')
+            base_url = args[0].get('base_url')
+            if current_qn is None or not base_url:
+                return streams
             cdn_map = {}
             for idx, info in enumerate(args[0].get('url_info') or []):
-                extra = info.get('extra', '')
+                if not isinstance(info, dict):
+                    continue
+                host = info.get('host')
+                if not host:
+                    continue
+                extra = info.get('extra') or ''
                 cdn_name = match1(extra, r'cdn=([^&]+)') or f'cdn_{idx}'
                 stream_url = {
-                    'host': info['host'],
+                    'host': host,
                     'base_url': base_url,
                     'extra': extra
                 }

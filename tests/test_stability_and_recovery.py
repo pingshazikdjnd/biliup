@@ -63,20 +63,44 @@ def _make_room_resp(
 
 class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self._orig_cwd = os.getcwd()
-        self._tmpdir = tempfile.TemporaryDirectory()
-        os.chdir(self._tmpdir.name)
-        self._config_snapshot = {
+        orig_cwd = os.getcwd()
+        tmpdir = tempfile.TemporaryDirectory()
+        self._tmpdir = tmpdir
+        self.addCleanup(tmpdir.cleanup)
+        os.chdir(tmpdir.name)
+        self.addCleanup(os.chdir, orig_cwd)
+
+        config_snapshot = {
             k: (v if k == 'PluginInfo' else copy.deepcopy(v))
             for k, v in config.data.items()
         }
-        self._penalty_snapshot = copy.deepcopy(bilibili_mod._BILIUP_PENALTY_STATE)
-        self._wbi_key_snapshot = bilibili_mod.wbi.key
-        self._wbi_last_update_snapshot = bilibili_mod.wbi.last_update
-        self._douyu_cache_snapshot = dict(douyu_mod._REAL_RID_CACHE)
-        self._pending_snapshot = set(app_mod.pending_download_urls)
-        self._plugin_info_snapshot = app_mod.context.get('PluginInfo')
-        self._url_upload_snapshot = copy.deepcopy(app_mod.context.get('url_upload_count', {}))
+        penalty_snapshot = copy.deepcopy(bilibili_mod._BILIUP_PENALTY_STATE)
+        wbi_key_snapshot = bilibili_mod.wbi.key
+        wbi_last_update_snapshot = bilibili_mod.wbi.last_update
+        douyu_cache_snapshot = dict(douyu_mod._REAL_RID_CACHE)
+        pending_snapshot = set(app_mod.pending_download_urls)
+        has_plugin_info = 'PluginInfo' in app_mod.context
+        plugin_info_snapshot = app_mod.context.get('PluginInfo')
+        url_upload_snapshot = copy.deepcopy(app_mod.context.get('url_upload_count', {}))
+
+        def _restore_shared_state():
+            bilibili_mod._BILIUP_PENALTY_STATE.clear()
+            bilibili_mod._BILIUP_PENALTY_STATE.update(penalty_snapshot)
+            bilibili_mod.wbi.key = wbi_key_snapshot
+            bilibili_mod.wbi.last_update = wbi_last_update_snapshot
+            douyu_mod._REAL_RID_CACHE.clear()
+            douyu_mod._REAL_RID_CACHE.update(douyu_cache_snapshot)
+            app_mod.pending_download_urls.clear()
+            app_mod.pending_download_urls.update(pending_snapshot)
+            if has_plugin_info:
+                app_mod.context['PluginInfo'] = plugin_info_snapshot
+            else:
+                app_mod.context.pop('PluginInfo', None)
+            app_mod.context['url_upload_count'] = url_upload_snapshot
+            config.data.clear()
+            config.data.update(config_snapshot)
+
+        self.addCleanup(_restore_shared_state)
 
         config.data.clear()
         config.data.update({
@@ -91,30 +115,11 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
         app_mod.pending_download_urls.clear()
         app_mod.context['url_upload_count'] = {}
 
-        db_file = os.path.join(self._tmpdir.name, 'test_stability.sqlite3')
+        db_file = os.path.join(tmpdir.name, 'test_stability.sqlite3')
         self._engine = create_engine(f'sqlite:///{db_file}', connect_args={'check_same_thread': False})
+        self.addCleanup(self._engine.dispose)
         BaseModel.metadata.create_all(self._engine)
         self._TestSession = sessionmaker(bind=self._engine, autocommit=False)
-
-    async def asyncTearDown(self):
-        self._engine.dispose()
-        os.chdir(self._orig_cwd)
-        self._tmpdir.cleanup()
-        bilibili_mod._BILIUP_PENALTY_STATE.clear()
-        bilibili_mod._BILIUP_PENALTY_STATE.update(self._penalty_snapshot)
-        bilibili_mod.wbi.key = self._wbi_key_snapshot
-        bilibili_mod.wbi.last_update = self._wbi_last_update_snapshot
-        douyu_mod._REAL_RID_CACHE.clear()
-        douyu_mod._REAL_RID_CACHE.update(self._douyu_cache_snapshot)
-        app_mod.pending_download_urls.clear()
-        app_mod.pending_download_urls.update(self._pending_snapshot)
-        if self._plugin_info_snapshot is not None:
-            app_mod.context['PluginInfo'] = self._plugin_info_snapshot
-        else:
-            app_mod.context.pop('PluginInfo', None)
-        app_mod.context['url_upload_count'] = self._url_upload_snapshot
-        config.data.clear()
-        config.data.update(self._config_snapshot)
 
     def _run_with_bg_loop(self, fn):
         bg_loop = asyncio.new_event_loop()
@@ -342,11 +347,15 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
 
     # 4. _RetryingAsyncClient 代理保留与建连重试
     async def test_4_retrying_async_client_preserves_env_proxies_and_retries_connect(self):
-        env_patch = {
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k.lower() not in {'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'}
+        }
+        clean_env.update({
             'HTTPS_PROXY': 'http://127.0.0.1:10808',
             'NO_PROXY': 'direct.example.com',
-        }
-        with patch.dict(os.environ, env_patch, clear=False):
+        })
+        with patch.dict(os.environ, clean_env, clear=True):
             c = util_mod._RetryingAsyncClient(
                 http2=True,
                 follow_redirects=True,
@@ -792,6 +801,7 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
             run_ret = self._run_with_bg_loop(bili_m3u8.run)
 
         self.assertFalse(run_ret)
+        reuse_health_mock.assert_awaited_once_with('https://old.cdn/live_old.m3u8?e=1')
         self.assertIsNone(bili_m3u8.raw_stream_url)
         self.assertTrue(bili_m3u8._retryable_failure)
         self.assertGreater(bilibili_mod._BILIUP_PENALTY_STATE['88802']['last_time'], 0)
@@ -1287,6 +1297,247 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
 
         for t in bili_zero_max.segment_processor_thread + bili_sync.segment_processor_thread:
             t.join(timeout=5)
+
+    # 15. PR Review 修复回归覆盖（Daemon 参数精准校验/SIGKILL存活保留PID/AccessDenied拒绝killpg、HTTP重定向防重放、Danmaku保存写入后回调与超时停止、bilibili b23/missing_live_status/hls_ts/malformed_codec/unnamed_cdn、纯秒数与time_range分段窗口同步）
+    async def test_15_pr_review_hardening_fixes(self):
+        # 15a. Daemon 精准进程身份校验 + AccessDenied 停机拒绝 killpg + SIGKILL 超时保留 PID
+        pidfile = os.path.join(self._tmpdir.name, 'watch_hardened.pid')
+        d = daemon_mod.Daemon(pidfile, lambda: None)
+        d._daemonize = lambda: None
+        d._run = lambda: None
+
+        tail_proc = MagicMock()
+        tail_proc.is_running.return_value = True
+        tail_proc.status.return_value = psutil.STATUS_RUNNING
+        tail_proc.name.return_value = 'tail'
+        tail_proc.cmdline.return_value = ['tail', '-f', '/tmp/biliup.log']
+
+        worker_proc = MagicMock()
+        worker_proc.is_running.return_value = True
+        worker_proc.status.return_value = psutil.STATUS_RUNNING
+        worker_proc.name.return_value = 'python3'
+        worker_proc.cmdline.return_value = ['/usr/bin/python3', 'worker.py', '--label', 'biliup-backup']
+
+        for fake_proc in (tail_proc, worker_proc):
+            with patch.object(daemon_mod.psutil, 'pid_exists', return_value=True), \
+                    patch.object(daemon_mod.psutil, 'Process', return_value=fake_proc):
+                self.assertFalse(daemon_mod._is_live_biliup_pid(22222))
+
+        denied_proc = MagicMock()
+        denied_proc.is_running.side_effect = psutil.AccessDenied(pid=33333)
+        with open(pidfile, 'w', encoding='utf-8') as f:
+            f.write('33333\n')
+        with patch.object(daemon_mod.psutil, 'pid_exists', return_value=True), \
+                patch.object(daemon_mod.psutil, 'Process', return_value=denied_proc), \
+                patch.object(daemon_mod.os, 'killpg', create=True) as mock_killpg:
+            with self.assertRaises(SystemExit) as cm_ad:
+                d.stop()
+        self.assertEqual(cm_ad.exception.code, 1)
+        self.assertTrue(os.path.exists(pidfile))
+        mock_killpg.assert_not_called()
+
+        # SIGKILL 后 2 秒进程仍存活时保留 pidfile 并退出非 0
+        stuck_proc = MagicMock()
+        stuck_proc.is_running.return_value = True
+        stuck_proc.status.return_value = psutil.STATUS_RUNNING
+        stuck_proc.name.return_value = 'biliup'
+        stuck_proc.cmdline.return_value = ['biliup', 'start']
+        mono_stuck = iter([100.0, 111.0, 111.0, 111.5, 113.5])
+        with patch.object(daemon_mod.signal, 'SIGKILL', 9, create=True), \
+                patch.object(daemon_mod.psutil, 'pid_exists', return_value=True), \
+                patch.object(daemon_mod.psutil, 'Process', return_value=stuck_proc), \
+                patch.object(daemon_mod.os, 'getpgid', create=True, return_value=33333), \
+                patch.object(daemon_mod.os, 'killpg', create=True), \
+                patch.object(daemon_mod.os, 'kill', create=True, return_value=None), \
+                patch.object(daemon_mod.time, 'monotonic', side_effect=lambda: next(mono_stuck)), \
+                patch.object(daemon_mod.time, 'sleep'):
+            with self.assertRaises(SystemExit) as cm_stuck:
+                d.stop()
+        self.assertEqual(cm_stuck.exception.code, 1)
+        self.assertTrue(os.path.exists(pidfile))
+
+        # 15b. _RetryingAsyncClient: POST 初始连接失败可重试，但 307/308 重定向目标连接失败不重放 POST
+        c = util_mod._RetryingAsyncClient(follow_redirects=True)
+        try:
+            post_req = c.build_request('POST', 'https://api.example.com/v1/query')
+            ok_post_resp = httpx.Response(200, request=post_req, text='ok')
+            with patch.object(
+                httpx.AsyncClient,
+                'send',
+                new=AsyncMock(side_effect=[httpx.ConnectTimeout('hop1 down', request=post_req), ok_post_resp]),
+            ) as super_send_init, \
+                    patch.object(util_mod.asyncio, 'sleep', new=AsyncMock()):
+                with self.assertLogs('biliup', level='WARNING') as retry_logs:
+                    res = await c.send(post_req)
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(super_send_init.await_count, 2)
+            self.assertTrue(any('HTTP 建连失败' in msg for msg in retry_logs.output))
+
+            redir_target_req = c.build_request('POST', 'https://target.example.com/v1/query')
+            with patch.object(
+                httpx.AsyncClient,
+                'send',
+                new=AsyncMock(side_effect=httpx.ConnectError('hop2 down', request=redir_target_req)),
+            ) as super_send_redir, \
+                    patch.object(util_mod.asyncio, 'sleep', new=AsyncMock()) as sleep_redir:
+                with self.assertRaises(httpx.ConnectError):
+                    await c.send(post_req)
+            self.assertEqual(super_send_redir.await_count, 1)
+            sleep_redir.assert_not_awaited()
+        finally:
+            await c.aclose()
+
+        # 15c. DanmakuClient: stop() 在初始化滞后期间被调用时，滞后启动的 __run 直接退出不再建连；save() 回调前确保 XML 落盘
+        dm_delayed = danmaku_mod.DanmakuClient('https://live.bilibili.com/12345', 'dm_delayed', {'room_id': 12345})
+        dm_delayed.stop()
+        with patch.object(danmaku_mod.Bilibili, 'get_ws_info', new=AsyncMock()) as ws_mock:
+            await dm_delayed._DanmakuClient__run(threading.Event())
+        ws_mock.assert_not_awaited()
+
+        dm_flush = danmaku_mod.DanmakuClient('https://live.bilibili.com/12345', 'dm_flush_base', {'room_id': 12345})
+        dm_flush._DanmakuClient__dm_queue = asyncio.Queue()
+        flush_task = asyncio.create_task(dm_flush._DanmakuClient__print_danmaku())
+        done_ev = asyncio.Event()
+        await dm_flush._DanmakuClient__dm_queue.put({
+            'msg_type': 'danmaku',
+            'content': 'after_save_interval_msg',
+            'uid': 1,
+            'color': '16777215',
+        })
+        await dm_flush._DanmakuClient__dm_queue.put({
+            'msg_type': 'save',
+            'file_name': 'flushed_segment.xml',
+            'callback': lambda: done_ev.set(),
+        })
+        await asyncio.wait_for(done_ev.wait(), timeout=2.0)
+        self.assertTrue(os.path.isfile('flushed_segment.xml'))
+        with open('flushed_segment.xml', 'r', encoding='utf-8') as xml_f:
+            self.assertIn('after_save_interval_msg', xml_f.read())
+        flush_task.cancel()
+        await asyncio.wait([flush_task])
+
+        # 15d. Bililive: b23.tv 瞬态错误可重试、room_info 缺 live_status 不误判下播、hls_ts 路由、畸形后续 codec 与匿名多 codec CDN 合并
+        bili_b23 = bilibili_mod.Bililive('bili_b23', 'https://b23.tv/abc123')
+        with patch.object(bilibili_mod.client, 'get', new=AsyncMock(side_effect=httpx.ConnectTimeout('b23 timeout'))):
+            self.assertFalse(await bili_b23.acheck_stream(is_check=False))
+        self.assertTrue(bili_b23._retryable_failure)
+
+        bili_bad_b23 = bilibili_mod.Bililive('bili_bad_b23', 'https://b23.tv/bad')
+        bad_redir = MagicMock()
+        bad_redir.status_code = 302
+        bad_redir.next_request = SimpleNamespace(url='https://www.example.com/not_live')
+        with patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=bad_redir)):
+            self.assertFalse(await bili_bad_b23.acheck_stream(is_check=False))
+        self.assertFalse(bili_bad_b23._retryable_failure)
+
+        bili_missing_ls = bilibili_mod.Bililive('bili_missing_ls', 'https://live.bilibili.com/90030')
+        bili_missing_ls.raw_stream_url = 'https://keep.example/old.m3u8'
+        missing_ls_resp = MagicMock()
+        missing_ls_resp.raise_for_status = MagicMock()
+        missing_ls_resp.json.return_value = {'code': 0, 'data': {'room_info': {'room_id': 90030}}}
+        with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
+                patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=missing_ls_resp)), \
+                patch.object(bili_missing_ls, 'update_wbi', new=AsyncMock()):
+            self.assertFalse(await bili_missing_ls.acheck_stream(is_check=False))
+        self.assertTrue(bili_missing_ls._retryable_failure)
+        self.assertEqual(bili_missing_ls.raw_stream_url, 'https://keep.example/old.m3u8')
+
+        bili_edge = bilibili_mod.Bililive('bili_edge', 'https://live.bilibili.com/90031')
+        bili_edge._Bililive__real_room_id = 90031
+        mixed_codecs_play_info = {
+            'playurl_info': {
+                'playurl': {
+                    'stream': [
+                        {
+                            'protocol_name': 'http_hls',
+                            'format': [
+                                {
+                                    'format_name': 'ts',
+                                    'codec': [
+                                        {
+                                            'current_qn': 10000,
+                                            'base_url': '/hls_ts.m3u8?',
+                                            'url_info': [{'host': 'https://hlsts.cdn', 'extra': 'cdn=tx'}],
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            'protocol_name': 'http_stream',
+                            'format': [
+                                {
+                                    'format_name': 'flv',
+                                    'codec': [
+                                        {
+                                            'current_qn': 10000,
+                                            'base_url': '/flv.flv?',
+                                            'url_info': [{'host': 'https://anon1.cdn', 'extra': 'foo=1'}],
+                                        },
+                                        {
+                                            'current_qn': 10000,
+                                            'base_url': '/flv2.flv?',
+                                            'url_info': [
+                                                {'host': 'https://anon2.cdn', 'extra': 'bar=2'},
+                                                {},
+                                            ],
+                                        },
+                                    ],
+                                }
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+        with patch.object(bili_edge, 'get_play_info', new=AsyncMock(return_value=mixed_codecs_play_info)):
+            hls_ts_streams = await bili_edge.aget_stream(10000, 'hls_ts', 0)
+            flv_streams = await bili_edge.aget_stream(10000, 'stream', 0)
+        self.assertEqual(hls_ts_streams[10000]['tx']['url']['base_url'], '/hls_ts.m3u8?')
+        self.assertEqual(len(flv_streams[10000]), 2)
+        self.assertEqual(
+            {info['url']['host'] for info in flv_streams[10000].values()},
+            {'https://anon1.cdn', 'https://anon2.cdn'},
+        )
+
+        # 15e. ffmpeg_download: 纯秒数 segment_time='120' 不被拉长，且基于 get_duration 结果记录 _last_effective_segment_sec
+        config['bili_transcode_recheck_max_segments'] = 3
+        config['bili_transcode_recheck_segment_time'] = '00:10:00'
+        recorded_plain_to = []
+
+        def _fake_plain_popen(cmd, **kwargs):
+            recorded_plain_to.append(cmd[cmd.index('-to') + 1] if '-to' in cmd else None)
+            proc = MagicMock()
+            proc.stdout.readline.return_value = b''
+            proc.returncode = 0
+            proc.__enter__.return_value = proc
+            proc.__exit__.return_value = False
+            return proc
+
+        bili_plain = bilibili_mod.Bililive('bili_plain_sec', 'https://live.bilibili.com/90032')
+        bili_plain.raw_stream_url = 'https://tx.cdn/live.flv'
+        bili_plain._prefer_ffmpeg_for_segment_recheck = True
+        bili_plain._transcode_recheck_count = 1
+        bili_plain.segment_time = '120'
+        with patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=_fake_plain_popen):
+            self.assertTrue(bili_plain.ffmpeg_download())
+        self.assertEqual(recorded_plain_to, ['120'])
+        self.assertEqual(bili_plain._last_effective_segment_sec, 120)
+
+        bili_tr = bilibili_mod.Bililive('bili_tr_limit', 'https://live.bilibili.com/90033')
+        bili_tr.raw_stream_url = 'https://tx.cdn/live.flv'
+        bili_tr._prefer_ffmpeg_for_segment_recheck = True
+        bili_tr._transcode_recheck_count = 1
+        bili_tr.segment_time = '01:00:00'
+        config['bili_transcode_recheck_segment_time'] = '00:05:00'
+        with patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.get_duration', return_value='00:02:00'), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=_fake_plain_popen):
+            self.assertTrue(bili_tr.ffmpeg_download())
+        self.assertEqual(recorded_plain_to[-1], '00:02:00')
+        self.assertEqual(bili_tr._last_effective_segment_sec, 120)
 
 
 if __name__ == '__main__':

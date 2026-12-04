@@ -13,7 +13,38 @@ import psutil
 logger = logging.getLogger('biliup')
 
 
-def _is_live_biliup_pid(pid: int) -> bool:
+def _is_biliup_cmdline(proc_name: str, cmdline) -> bool:
+    if proc_name in {'biliup', 'biliup.exe'}:
+        return True
+    tokens = [str(arg).strip().lower() for arg in (cmdline or []) if str(arg).strip()]
+    if not tokens:
+        return False
+    executable = os.path.basename(tokens[0])
+    if executable in {'biliup', 'biliup.exe'}:
+        return True
+    if 'python' in executable or 'pypy' in executable:
+        for idx in range(1, len(tokens)):
+            token = tokens[idx]
+            if token == '-m' and idx + 1 < len(tokens):
+                return tokens[idx + 1] in {'biliup', 'biliup.__main__'}
+            if token.startswith('-m') and len(token) > 2:
+                return token[2:] in {'biliup', 'biliup.__main__'}
+            if not token.startswith('-'):
+                if idx > 1 and tokens[idx - 1] in {'-w', '-x'}:
+                    continue
+                script_base = os.path.basename(token)
+                norm_token = token.replace('\\', '/')
+                if (
+                    script_base in {'biliup', 'biliup.exe'}
+                    or norm_token.endswith('/biliup/__main__.py')
+                    or norm_token == 'biliup/__main__.py'
+                ):
+                    return True
+                return False
+    return False
+
+
+def _inspect_biliup_pid(pid: int):
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not psutil.pid_exists(pid):
         return False
     try:
@@ -21,17 +52,18 @@ def _is_live_biliup_pid(pid: int) -> bool:
         if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
             return False
         proc_name = (proc.name() or '').lower()
-        if 'biliup' in proc_name:
-            return True
         cmdline = proc.cmdline() or []
-        cmdline_str = ' '.join(str(arg) for arg in cmdline).lower()
-        return 'biliup' in cmdline_str
+        return _is_biliup_cmdline(proc_name, cmdline)
     except psutil.NoSuchProcess:
         return False
     except psutil.AccessDenied:
-        return True
+        return None
     except psutil.Error:
         return False
+
+
+def _is_live_biliup_pid(pid: int) -> bool:
+    return _inspect_biliup_pid(pid) is not False
 
 
 # python模拟linux的守护进程
@@ -131,10 +163,14 @@ class Daemon(object):
             sys.stderr.write(message % self.pidfile)
             return
 
-        if not _is_live_biliup_pid(pid):
+        pid_status = _inspect_biliup_pid(pid)
+        if pid_status is False:
             logger.warning(f'检测到陈旧或非 biliup 的 PID 文件 {self.pidfile} (pid={pid})，自动清理后退出')
             self.delpid()
             return
+        if pid_status is None:
+            logger.error(f'权限不足，无法校验 PID {pid} 身份，保留 PID 文件 {self.pidfile} 并放弃停止')
+            sys.exit(1)
 
         # 杀进程
         deadline = time.monotonic() + 10.0
@@ -153,16 +189,24 @@ class Daemon(object):
                                 raise
                             kill_esrch = True
                         if not kill_esrch:
+                            confirmed_dead = False
                             kill_deadline = time.monotonic() + 2.0
-                            while time.monotonic() < kill_deadline:
+                            while True:
                                 try:
                                     os.kill(pid, 0)
                                 except OSError as probe_err:
                                     if isinstance(probe_err, ProcessLookupError) or probe_err.errno == errno.ESRCH:
+                                        confirmed_dead = True
                                         break
                                 if not _is_live_biliup_pid(pid):
+                                    confirmed_dead = True
+                                    break
+                                if time.monotonic() >= kill_deadline:
                                     break
                                 time.sleep(0.1)
+                            if not confirmed_dead:
+                                logger.error(f'守护进程 (pid={pid}) 在 SIGKILL 后 2 秒内仍未退出，保留 PID 文件 {self.pidfile}')
+                                sys.exit(1)
                     self.delpid()
                     break
                 time.sleep(0.1)
