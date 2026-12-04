@@ -65,13 +65,22 @@ def check_timerange(name):
 
         start_dt = datetime.fromisoformat(time_range[0].replace('Z', '+00:00'))
         end_dt = datetime.fromisoformat(time_range[1].replace('Z', '+00:00'))
-        start = (start_dt.astimezone(timezone.utc) if start_dt.tzinfo is not None else start_dt).time()
-        end = (end_dt.astimezone(timezone.utc) if end_dt.tzinfo is not None else end_dt).time()
+        if start_dt.tzinfo is not None or end_dt.tzinfo is not None:
+            local_tz = datetime.now().astimezone().tzinfo
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=local_tz)
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=local_tz)
+            start = start_dt.astimezone(timezone.utc).time()
+            end = end_dt.astimezone(timezone.utc).time()
+            now = datetime.now(timezone.utc).time()
+        else:
+            start = start_dt.time()
+            end = end_dt.time()
+            now = datetime.now().time()
     except Exception as e:
         logger.error(f'parsing time range {e}')
         return True
-
-    now = datetime.now(timezone.utc).time()
 
     # Normal interval (e.g. 16:00 → 20:00)
     if start <= end:

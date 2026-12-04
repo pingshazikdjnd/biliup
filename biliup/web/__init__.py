@@ -82,7 +82,7 @@ def _load_cookies_from_file(path: str) -> dict:
 # 全局变量存储密码
 GLOBAL_PASSWORD = None
 MAX_PROXY_BODY_SIZE = 10 * 1024 * 1024  # 10 MB
-STATIC_TOKEN_TTL_SECONDS = 7200  # 2 小时
+STATIC_TOKEN_TTL_SECONDS = 86400  # 24 小时，避免观看超 2 小时录播拖进度条时 401 中断
 
 
 def generate_static_token(secret: bytes, filename: str, ttl: int = STATIC_TOKEN_TTL_SECONDS) -> str:
@@ -125,7 +125,6 @@ _UNIX_SENSITIVE_PREFIXES = (
     '/proc/',
     '/sys/',
     '/dev/',
-    '/root/',
     '/boot/',
     '/bin/',
     '/sbin/',
@@ -380,6 +379,39 @@ async def qrcode_get(request):
 
 _qr_pool = None
 _qr_pool_lock = threading.Lock()
+_active_qr_procs = set()
+
+
+def _qr_login_worker(payload_json: str, conn):
+    try:
+        res = stream_gears.login_by_qrcode(payload_json, None)
+        conn.send(('ok', res))
+    except Exception as exc:
+        try:
+            conn.send(('err', str(exc) or type(exc).__name__))
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _terminate_qr_process(proc):
+    if proc is None:
+        return
+    try:
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=3)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=1)
+        else:
+            proc.join(timeout=1)
+    except Exception:
+        pass
 
 
 def _get_qr_pool():
@@ -396,6 +428,10 @@ def _shutdown_qr_pool():
     with _qr_pool_lock:
         pool_ref = _qr_pool
         _qr_pool = None
+        active_procs = list(_active_qr_procs)
+        _active_qr_procs.clear()
+    for proc in active_procs:
+        _terminate_qr_process(proc)
     if pool_ref is not None:
         processes = list((getattr(pool_ref, '_processes', None) or {}).values())
         pool_ref.shutdown(wait=False, cancel_futures=True)
@@ -418,14 +454,52 @@ def _shutdown_qr_pool():
 atexit.register(_shutdown_qr_pool)
 
 
+async def _run_qrcode_login(payload_json: str, timeout: float = 180.0) -> str:
+    """在可取消的独立子进程中执行扫码轮询，客户端断开或超时时立即终止子进程，避免阻塞后续扫码。"""
+    mp_ctx = multiprocessing.get_context('spawn')
+    parent_conn, child_conn = mp_ctx.Pipe(duplex=False)
+    proc = mp_ctx.Process(target=_qr_login_worker, args=(payload_json, child_conn), daemon=True)
+    with _qr_pool_lock:
+        _active_qr_procs.add(proc)
+    try:
+        proc.start()
+        try:
+            child_conn.close()
+        except Exception:
+            pass
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("qrcode login timed out")
+            ready = await asyncio.to_thread(parent_conn.poll, min(0.25, remaining))
+            if ready:
+                status, payload = parent_conn.recv()
+                if status == 'ok':
+                    return payload
+                raise RuntimeError(payload)
+            if not proc.is_alive():
+                if parent_conn.poll(0):
+                    status, payload = parent_conn.recv()
+                    if status == 'ok':
+                        return payload
+                    raise RuntimeError(payload)
+                raise RuntimeError(f"qrcode login process exited unexpectedly (code={proc.exitcode})")
+    finally:
+        try:
+            parent_conn.close()
+        except Exception:
+            pass
+        with _qr_pool_lock:
+            _active_qr_procs.discard(proc)
+        await asyncio.to_thread(_terminate_qr_process, proc)
+
+
 @routes.post('/v1/login_by_qrcode')
 async def qrcode_login(request):
     post_data = await request.json()
     try:
-        loop = asyncio.get_running_loop()
-        qr_pool = _get_qr_pool()
-        task = loop.run_in_executor(qr_pool, stream_gears.login_by_qrcode, json.dumps(post_data), None)
-        res = await asyncio.wait_for(task, 180)
+        res = await _run_qrcode_login(json.dumps(post_data), timeout=180.0)
         data = json.loads(res)
         mid = str(data["token_info"]["mid"])
         if not mid.isdigit():

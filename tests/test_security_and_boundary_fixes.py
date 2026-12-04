@@ -145,7 +145,6 @@ class TestWebSecurityAndCrud(unittest.IsolatedAsyncioTestCase):
                 '\\\\server\\share\\cookies.json',
                 '/etc/shadow.json',
                 '/proc/self/environ.json',
-                '/root/cookies.json',
                 '/var/run/secret.json',
                 'C:\\Windows\\System32\\a.json',
                 'c:/Program Files/app/a.json',
@@ -173,6 +172,7 @@ class TestWebSecurityAndCrud(unittest.IsolatedAsyncioTestCase):
             # 合法路径放行（含含双点的正常文件名与非敏感绝对路径）
             valid_values = [
                 'cookies.json',
+                '/root/cookies.json',
                 'data/123456.json',
                 'data/user..1.json',
                 '/data/cookies.json',

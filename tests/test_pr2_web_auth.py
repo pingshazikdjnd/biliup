@@ -398,28 +398,32 @@ class TestPR2WebAuth(unittest.IsolatedAsyncioTestCase):
             'cookie_info': {'cookies': []},
         })
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, \
-             patch.object(web_mod, '_get_qr_pool', return_value=pool):
-            with patch.object(web_mod.stream_gears, 'login_by_qrcode', return_value=new_payload):
-                resp = await client.post('/v1/login_by_qrcode', json={'auth_code': 'abc'})
-                self.assertEqual(resp.status, 200)
-                self.assertEqual(await resp.json(), {'filename': 'data/123456.json'})
+        async def _fake_qr_ok(*_args, **_kwargs):
+            return new_payload
 
-            with open(target_file, 'r', encoding='utf-8') as f:
-                self.assertEqual(f.read(), new_payload)
-            self.assertEqual([n for n in os.listdir('data') if n.endswith('.tmp')], [])
-            if os.name != 'nt':
-                self.assertEqual(stat.S_IMODE(os.stat(target_file).st_mode), 0o600)
+        with patch.object(web_mod, '_run_qrcode_login', side_effect=_fake_qr_ok):
+            resp = await client.post('/v1/login_by_qrcode', json={'auth_code': 'abc'})
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(await resp.json(), {'filename': 'data/123456.json'})
 
-            # 写入/替换失败时保留原文件并清理 .tmp 残留
-            with patch.object(web_mod.stream_gears, 'login_by_qrcode', return_value='{"token_info": {"mid": 123456}, "new": 1}'):
-                with patch.object(web_mod.os, 'replace', side_effect=OSError('disk full')):
-                    err_resp = await client.post('/v1/login_by_qrcode', json={'auth_code': 'abc'})
-                    self.assertEqual(err_resp.status, 400)
+        with open(target_file, 'r', encoding='utf-8') as f:
+            self.assertEqual(f.read(), new_payload)
+        self.assertEqual([n for n in os.listdir('data') if n.endswith('.tmp')], [])
+        if os.name != 'nt':
+            self.assertEqual(stat.S_IMODE(os.stat(target_file).st_mode), 0o600)
 
-            with open(target_file, 'r', encoding='utf-8') as f:
-                self.assertEqual(f.read(), new_payload)
-            self.assertEqual([n for n in os.listdir('data') if n.endswith('.tmp')], [])
+        # 写入/替换失败时保留原文件并清理 .tmp 残留
+        async def _fake_qr_new(*_args, **_kwargs):
+            return '{"token_info": {"mid": 123456}, "new": 1}'
+
+        with patch.object(web_mod, '_run_qrcode_login', side_effect=_fake_qr_new):
+            with patch.object(web_mod.os, 'replace', side_effect=OSError('disk full')):
+                err_resp = await client.post('/v1/login_by_qrcode', json={'auth_code': 'abc'})
+                self.assertEqual(err_resp.status, 400)
+
+        with open(target_file, 'r', encoding='utf-8') as f:
+            self.assertEqual(f.read(), new_payload)
+        self.assertEqual([n for n in os.listdir('data') if n.endswith('.tmp')], [])
 
 
 if __name__ == '__main__':

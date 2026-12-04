@@ -61,10 +61,17 @@ pub async fn download(
 pub fn construct_headers(hash_map: HashMap<String, String>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (key, value) in hash_map.iter() {
-        headers.insert(
-            HeaderName::from_str(key).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
-        );
+        match (HeaderName::from_str(key), HeaderValue::from_str(value)) {
+            (Ok(name), Ok(val)) => {
+                headers.insert(name, val);
+            }
+            (Err(e), _) => {
+                tracing::warn!("Skipping invalid header name {:?}: {}", key, e);
+            }
+            (_, Err(e)) => {
+                tracing::warn!("Skipping invalid header value for {:?}: {}", key, e);
+            }
+        }
     }
     headers
 }
@@ -94,6 +101,21 @@ mod tests {
     use crate::downloader::util::Segmentable;
     use anyhow::Result;
     use reqwest::header::{HeaderMap, HeaderValue, REFERER};
+
+    #[test]
+    fn test_construct_headers_skips_invalid_values_without_panic() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("Referer".to_string(), "https://live.bilibili.com/1".to_string());
+        map.insert("Cookie".to_string(), "SESSDATA=abc\r\ninjected".to_string());
+        map.insert("Bad Header Name".to_string(), "value".to_string());
+
+        let headers = super::construct_headers(map);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers.get("referer").unwrap(),
+            "https://live.bilibili.com/1"
+        );
+    }
 
     #[test]
     #[ignore]

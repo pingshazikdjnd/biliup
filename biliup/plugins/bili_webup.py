@@ -46,7 +46,14 @@ class BiliWeb(UploadBase):
         tags: Optional[List[str]] = None,
         cover_path=None,
         description='',
-        credits=[],
+        credits=None,
+        dolby=0,
+        hires=0,
+        no_reprint=0,
+        is_only_self=0,
+        charging_pay=0,
+        copyright_source=None,
+        extra_fields="",
         section_id: Optional[int] = None,
         up_close_reply=0,
         up_selection_reply=0,
@@ -82,12 +89,27 @@ class BiliWeb(UploadBase):
         self.threads = threads
         self.tid = tid
         self.tags = tags
-        self.cover_path = cover_path
+        if cover_path:
+            self.cover_path = cover_path
+        elif "live_cover_path" in self.data:
+            self.cover_path = self.data["live_cover_path"]
+        else:
+            self.cover_path = None
         self.desc = description
-        self.credits = credits
+        self.credits = credits if credits else []
         self.dynamic = dynamic
         self.copyright = copyright
+        self.copyright_source = copyright_source
         self.dtime = dtime
+        self.dolby = dolby
+        self.hires = hires
+        self.no_reprint = no_reprint
+        self.is_only_self = is_only_self
+        self.charging_pay = charging_pay
+        if 'extra_fields' in data:
+            self.extra_fields = data.get('extra_fields', '')
+        else:
+            self.extra_fields = extra_fields
         self.section_id = section_id
         self.up_close_reply = bool(up_close_reply)
         self.up_selection_reply = bool(up_selection_reply)
@@ -107,9 +129,14 @@ class BiliWeb(UploadBase):
         logger.info(f"开始上传视频 {database_row_id}")
         video = Data()
         video.dynamic = self.dynamic
+        video.dolby = self.dolby
+        video.lossless_music = self.hires
+        video.no_reprint = self.no_reprint
+        video.charging_pay = self.charging_pay
         video.up_close_reply = self.up_close_reply
         video.up_selection_reply = self.up_selection_reply
         video.up_close_danmu = self.up_close_danmu
+        video.extra_fields = self.extra_fields
         with BiliBili(video) as bili:
             bili.app_key = self.user.get('app_key')
             bili.appsec = self.user.get('appsec')
@@ -130,7 +157,7 @@ class BiliWeb(UploadBase):
             video.desc = self.desc
             video.copyright = self.copyright
             if self.copyright == 2:
-                video.source = self.data["url"]  # 添加转载地址说明
+                video.source = self.copyright_source if self.copyright_source else (self.data.get("url") or "")  # 添加转载地址说明
             # 设置视频分区,默认为174 生活，其他分区
             video.tid = self.tid
             video.set_tag(self.tags)
@@ -708,6 +735,7 @@ class BiliBili:
         }
         attempt = 0
         last_err = None
+        parts.sort(key=lambda x: x["partNumber"])
         while attempt <= 5:  # 一旦放弃就会丢失前面所有的进度，多试几次吧
             try:
                 r = self.__session.post(url, params=p, json={"parts": parts}, headers=headers, timeout=15).json()
@@ -778,10 +806,24 @@ class BiliBili:
             raise Exception(f'不存在的选项：{submit_api}')
         return ret
 
+    def _build_submit_payload(self):
+        payload = asdict(self.video)
+        raw_extra = payload.pop('extra_fields', '')
+        if isinstance(raw_extra, str) and raw_extra.strip():
+            try:
+                parsed = json.loads(raw_extra)
+                if isinstance(parsed, dict):
+                    payload.update(parsed)
+            except json.JSONDecodeError:
+                logger.warning('忽略无法解析的 extra_fields: %r', raw_extra)
+        elif isinstance(raw_extra, dict):
+            payload.update(raw_extra)
+        return payload
+
     def submit_web(self):
         logger.info('使用网页端api提交')
         return self.__session.post(f'https://member.bilibili.com/x/vu/web/add?csrf={self.__bili_jct}', timeout=5,
-                                   json=asdict(self.video)).json()
+                                   json=self._build_submit_payload()).json()
 
     def submit_client(self):
         logger.info('使用客户端api端提交')
@@ -968,18 +1010,21 @@ class Data:
     tag: Union[list, str] = ''
     videos: list = field(default_factory=list)
     dtime: Any = None
+    dolby: int = 0
+    lossless_music: int = 0
+    no_reprint: int = 0
+    charging_pay: int = 0
+    extra_fields: Union[str, dict] = ''
     up_close_reply: bool = False
     up_selection_reply: bool = False
     up_close_danmu: bool = False
     open_subtitle: InitVar[bool] = False
 
     # interactive: int = 0
-    # no_reprint: int 1
-    # charging_pay: int 1
 
     def __post_init__(self, open_subtitle):
         self.subtitle = {"open": int(open_subtitle), "lan": ""}
-        if self.dtime and self.dtime - int(time.time()) <= 14400:
+        if self.dtime and self.dtime - int(time.time()) <= 7200:
             self.dtime = None
         if isinstance(self.tag, list):
             self.tag = ','.join(self.tag)

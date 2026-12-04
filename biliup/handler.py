@@ -180,11 +180,31 @@ def pre_processor(name, url):
     yield Event(DOWNLOAD, (name, url))
 
 
+def _resolve_streamer_entry(name: str, url: str = None):
+    streamers = config.get('streamers') or {}
+    cfg = streamers.get(name)
+    if isinstance(cfg, dict):
+        return name, cfg
+    if url:
+        for cand_name, candidate in streamers.items():
+            if not isinstance(candidate, dict):
+                continue
+            cand_url = candidate.get('url')
+            if cand_url == url or (isinstance(cand_url, (list, tuple, set)) and url in cand_url):
+                return cand_name, candidate
+    return name, {}
+
+
+def _get_streamer_cfg_by_name_or_url(name: str, url: str = None) -> dict:
+    _, cfg = _resolve_streamer_entry(name, url)
+    return cfg
+
+
 def _run_downloaded_processor(stream_info):
     name = stream_info['name']
     url = stream_info['url']
     # 下载后处理 上传前处理
-    downloaded_processor = config['streamers'].get(name, {}).get('downloaded_processor')
+    downloaded_processor = _get_streamer_cfg_by_name_or_url(name, url).get('downloaded_processor')
     if downloaded_processor:
         default_date = time.localtime()
         file_list = UploadBase.file_list(name)
@@ -208,12 +228,14 @@ def process(name, url):
         with NamedLock('download_dispatch'):
             url_status[url] = 1
             pending_download_urls.discard(url)
-        stream_info = biliup_download(name, url, config['streamers'][name].copy())
+        stream_info = biliup_download(name, url, _get_streamer_cfg_by_name_or_url(name, url).copy())
         _run_downloaded_processor(stream_info)
         if stream_info.get('disk_soft_triggered'):
             _mark_pending_soft_upload(stream_info.get('url') or url)
         upload_stream_info = stream_info
-    except Exception as e:
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:
         logger.exception(f"下载错误: {name} - {e}")
     finally:
         # 下载结束
@@ -581,7 +603,8 @@ def process_upload(stream_info):
                         )
             finally:
                 UploadBase.reset_last_claimed_videos()
-                post_processor = config['streamers'].get(name, {}).get("postprocessor", None)
+                streamer_cfg_for_post = _get_streamer_cfg_by_name_or_url(name, url)
+                post_processor = streamer_cfg_for_post.get("postprocessor", None)
                 if post_processor is not None and (expt is not None or filelist):
                     for processor in post_processor:
                         if isinstance(processor, dict) and processor.get('webhook') is not None:
@@ -590,7 +613,7 @@ def process_upload(stream_info):
                                 res = requests.post(
                                     url = processor.get('webhook'),
                                     json = {
-                                        "stream_info": {**stream_info, **config['streamers'].get(stream_info['name'], {})},
+                                        "stream_info": {**stream_info, **streamer_cfg_for_post},
                                         "caught_error": str(expt) if expt else ""
                                     },
                                     timeout = 15
@@ -616,7 +639,8 @@ def process_upload(stream_info):
 
         if filelist:
             if not webhook_failed:
-                uploaded(name, stream_info.get('live_cover_path'), filelist)
+                resolved_name, _ = _resolve_streamer_entry(name, url)
+                uploaded(resolved_name, stream_info.get('live_cover_path'), filelist)
             else:
                 logger.warning(f"{name} webhook 未返回 success，保留本地文件以便后续处理")
     except Exception:

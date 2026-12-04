@@ -29,6 +29,22 @@ def merge_dict(*dicts):
             result.update(d)
     return result
 
+def _resolve_streamer_cfg(name, url=None):
+    """优先按主播备注获取配置；录制期间若备注被改名则按 url 回退匹配，避免 KeyError 丢失投稿。"""
+    streamers = config.get('streamers') or {}
+    cfg = streamers.get(name)
+    if isinstance(cfg, dict):
+        return cfg
+    if url:
+        for candidate in streamers.values():
+            if not isinstance(candidate, dict):
+                continue
+            cand_url = candidate.get('url')
+            if cand_url == url or (isinstance(cand_url, (list, tuple, set)) and url in cand_url):
+                return candidate
+    return {}
+
+
 def upload(data, target_files=None):
     """
     上传入口
@@ -39,7 +55,7 @@ def upload(data, target_files=None):
     """
     try:
         index = data['name']
-        streamer_cfg = config['streamers'][index]
+        streamer_cfg = _resolve_streamer_cfg(index, data.get('url'))
         context = {
             **config,
             **{
@@ -178,11 +194,12 @@ def fmt_title_and_desc(data):
     :return: {name,url,date,format_title}
     """
     index = data['name']
+    streamer_cfg = _resolve_streamer_cfg(index, data.get('url'))
     context = {
         **config,
         **{
             k: v
-            for k, v in config['streamers'][index].items()
+            for k, v in streamer_cfg.items()
             if v is not None and not (v == '' and k in _INHERIT_IF_EMPTY_KEYS)
         },
     }

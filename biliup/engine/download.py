@@ -1265,7 +1265,9 @@ class DownloadBase(ABC):
             # 下载结果
             try:
                 ret = self.run()
-            except Exception:
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:
                 logger.warning(f"{self.plugin_msg}: 下载失败", exc_info=True)
                 ret = False
             finally:
@@ -1606,11 +1608,15 @@ def get_duration(segment_time_str, time_range_str):
         if not isinstance(time_range, (list, tuple)) or len(time_range) != 2:
             return segment_time_str
         end_dt = datetime.fromisoformat(time_range[1].replace('Z', '+00:00'))
-        end_time = (end_dt.astimezone(timezone.utc) if end_dt.tzinfo is not None else end_dt).time()
+        if end_dt.tzinfo is not None:
+            end_time = end_dt.astimezone(timezone.utc).time()
+            now = datetime.now(timezone.utc).time()
+        else:
+            end_time = end_dt.time()
+            now = datetime.now().time()
     except Exception as e:
         return segment_time_str
 
-    now = datetime.now(timezone.utc).time()
     now_sec = now.hour * 3600 + now.minute * 60 + now.second
     end_sec = end_time.hour * 3600 + end_time.minute * 60 + end_time.second
 

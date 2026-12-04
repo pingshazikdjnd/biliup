@@ -78,6 +78,7 @@ const TemplateModal: React.FC<TemplateModalProps> = ({ children, entity, onOk })
   } = useSWR<StudioEntity[]>('/v1/upload/streamers', fetcher)
 
   const [visible, setVisible] = useState(false)
+  const [, setPostprocessorTick] = useState(0)
   const showDialog = () => {
     setVisible(true)
   }
@@ -169,7 +170,21 @@ const TemplateModal: React.FC<TemplateModalProps> = ({ children, entity, onOk })
           paddingRight: 10,
         }}
       >
-        <Form initValues={initEntity} getFormApi={formApi => (api.current = formApi)}>
+        <Form
+          initValues={initEntity}
+          getFormApi={formApi => (api.current = formApi)}
+          onValueChange={(_values, changedValue) => {
+            if (
+              changedValue &&
+              typeof changedValue === 'object' &&
+              Object.keys(changedValue).some(
+                k => k === 'postprocessor' || k.startsWith('postprocessor')
+              )
+            ) {
+              setPostprocessorTick(tick => tick + 1)
+            }
+          }}
+        >
           <Form.Input
             field="remark"
             label="录播备注"
@@ -204,7 +219,14 @@ const TemplateModal: React.FC<TemplateModalProps> = ({ children, entity, onOk })
                   </Button>
                 </Form.Slot>
 
-                {arrayFields.map(({ field, key, remove }, i) => (
+                {arrayFields.map(({ field, key, remove }, i) => {
+                  const initPostItem = Array.isArray(initEntity?.postprocessor)
+                    ? (initEntity?.postprocessor[i] as any)
+                    : undefined
+                  const currentCmd =
+                    api.current?.getValue(field)?.cmd ??
+                    (entity === undefined && i === 0 ? 'rm' : initPostItem?.cmd)
+                  return (
                   <div key={key} style={{ display: 'flex' }}>
                     <Form.Select
                       field={`${field}.cmd`}
@@ -217,14 +239,14 @@ const TemplateModal: React.FC<TemplateModalProps> = ({ children, entity, onOk })
                       <Form.Select.Option value="rm">rm（删除文件）</Form.Select.Option>
                       <Form.Select.Option value="webhook">webhook</Form.Select.Option>
                     </Form.Select>
-                    {api.current?.getValue(field)?.cmd !== 'rm' ? (
+                    {currentCmd !== 'rm' ? (
                       <Form.Input
                         field={`${field}.value`}
                         label="="
                         labelPosition="inset"
                         rules={[{ required: true, message }]}
                         style={{ width: 300, marginRight: 16 }}
-                        placeholder={ api.current?.getValue(field)?.cmd === 'webhook' ? 'https://example.com/notify' : undefined }
+                        placeholder={ currentCmd === 'webhook' ? 'https://example.com/notify' : undefined }
                       ></Form.Input>
                     ) : null}
                     <Button
@@ -236,7 +258,8 @@ const TemplateModal: React.FC<TemplateModalProps> = ({ children, entity, onOk })
                       style={{ margin: 12 }}
                     />
                   </div>
-                ))}
+                  )
+                })}
                 <div style={{ position: 'relative' }}>
                   <Collapsible isOpen={isOpen} collapseHeight={60} style={{ ...maskStyle }}>
                     {collapsed}

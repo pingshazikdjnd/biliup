@@ -191,7 +191,15 @@ pub async fn upload(studio_pre: StudioPre, submit: Option<&str>, proxy: Option<&
     }
 
     let submit = match submit {
-        Some(submit) => SubmitOption::from_str(submit).unwrap_or(SubmitOption::App),
+        Some(raw) => match SubmitOption::from_str(raw) {
+            Ok(opt) => opt,
+            Err(_) => {
+                tracing::warn!(
+                    "stream-gears uploader does not support submit_api={raw:?}; falling back to app"
+                );
+                SubmitOption::App
+            }
+        },
         _ => SubmitOption::App,
     };
 
