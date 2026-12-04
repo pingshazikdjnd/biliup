@@ -17,7 +17,7 @@ import copy
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator, Dict, List, Callable, Optional, Tuple
 from urllib.parse import urlparse, urljoin
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import psutil
 import requests
@@ -524,7 +524,7 @@ class DownloadBase(ABC):
                 return False
 
         # 检查时间范围
-        if not check_timerange(self.fname):
+        if not check_timerange(self.fname, url=self.url, fallback_time_range=getattr(self, 'time_range', None)):
             return False
 
         return True
@@ -1072,7 +1072,7 @@ class DownloadBase(ABC):
                                 stop_deadline = time.monotonic() + 15.0
                                 _send_graceful_stop()
 
-                        if not stop_requested and self.time_range and not check_timerange(self.fname):
+                        if not stop_requested and self.time_range and not check_timerange(self.fname, url=self.url, fallback_time_range=self.time_range):
                             logger.info(f"{self.plugin_msg}: 超出录制时间范围，通知 mesio 优雅停止")
                             stopped_by_timerange = True
                             stop_requested = True
@@ -1611,17 +1611,20 @@ def get_duration(segment_time_str, time_range_str):
         if end_dt.tzinfo is not None:
             end_time = end_dt.astimezone(timezone.utc).time()
             now = datetime.now(timezone.utc).time()
+            now_sec = now.hour * 3600 + now.minute * 60 + now.second
+            end_sec = end_time.hour * 3600 + end_time.minute * 60 + end_time.second
+            diff = end_sec - now_sec if end_sec >= now_sec else (24 * 3600 - now_sec + end_sec)
         else:
+            now_local = datetime.now().astimezone()
             end_time = end_dt.time()
-            now = datetime.now().time()
+            now_clock = (now_local.hour, now_local.minute, now_local.second)
+            end_clock = (end_time.hour, end_time.minute, end_time.second)
+            target_date = now_local.date() if end_clock >= now_clock else (now_local.date() + timedelta(days=1))
+            end_local = datetime.combine(target_date, end_time).astimezone()
+            diff = int((end_local.astimezone(timezone.utc) - now_local.astimezone(timezone.utc)).total_seconds())
     except Exception as e:
         return segment_time_str
 
-    now_sec = now.hour * 3600 + now.minute * 60 + now.second
-    end_sec = end_time.hour * 3600 + end_time.minute * 60 + end_time.second
-
-    # 计算到结束时间的秒数
-    diff = end_sec - now_sec if end_sec >= now_sec else (24 * 3600 - now_sec + end_sec)
     if diff <= 0:
         diff = 1
 

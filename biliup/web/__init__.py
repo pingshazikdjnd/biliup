@@ -377,25 +377,12 @@ async def qrcode_get(request):
     return web.json_response(r)
 
 
+from biliup.common.qr_worker import qr_login_worker
+
 _qr_pool = None
 _qr_pool_lock = threading.Lock()
 _active_qr_procs = set()
-
-
-def _qr_login_worker(payload_json: str, conn):
-    try:
-        res = stream_gears.login_by_qrcode(payload_json, None)
-        conn.send(('ok', res))
-    except Exception as exc:
-        try:
-            conn.send(('err', str(exc) or type(exc).__name__))
-        except Exception:
-            pass
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+_qr_login_worker = qr_login_worker
 
 
 def _terminate_qr_process(proc):
@@ -408,6 +395,8 @@ def _terminate_qr_process(proc):
             if proc.is_alive():
                 proc.kill()
                 proc.join(timeout=1)
+                if proc.is_alive():
+                    logger.warning("QR login subprocess (pid=%s) still alive after kill()", getattr(proc, "pid", None))
         else:
             proc.join(timeout=1)
     except Exception:
@@ -454,11 +443,11 @@ def _shutdown_qr_pool():
 atexit.register(_shutdown_qr_pool)
 
 
-async def _run_qrcode_login(payload_json: str, timeout: float = 180.0) -> str:
+async def _run_qrcode_login(payload_json: str, timeout: float = 180.0, request=None) -> str:
     """在可取消的独立子进程中执行扫码轮询，客户端断开或超时时立即终止子进程，避免阻塞后续扫码。"""
     mp_ctx = multiprocessing.get_context('spawn')
     parent_conn, child_conn = mp_ctx.Pipe(duplex=False)
-    proc = mp_ctx.Process(target=_qr_login_worker, args=(payload_json, child_conn), daemon=True)
+    proc = mp_ctx.Process(target=qr_login_worker, args=(payload_json, child_conn), daemon=True)
     with _qr_pool_lock:
         _active_qr_procs.add(proc)
     try:
@@ -469,6 +458,10 @@ async def _run_qrcode_login(payload_json: str, timeout: float = 180.0) -> str:
             pass
         deadline = time.monotonic() + timeout
         while True:
+            if request is not None:
+                transport = getattr(request, 'transport', None)
+                if transport is None or transport.is_closing():
+                    raise asyncio.CancelledError("client disconnected during qrcode login")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise asyncio.TimeoutError("qrcode login timed out")
@@ -499,7 +492,7 @@ async def _run_qrcode_login(payload_json: str, timeout: float = 180.0) -> str:
 async def qrcode_login(request):
     post_data = await request.json()
     try:
-        res = await _run_qrcode_login(json.dumps(post_data), timeout=180.0)
+        res = await _run_qrcode_login(json.dumps(post_data), timeout=180.0, request=request)
         data = json.loads(res)
         mid = str(data["token_info"]["mid"])
         if not mid.isdigit():
@@ -531,6 +524,9 @@ async def qrcode_login(request):
         return web.json_response({
             'filename': filename
         })
+    except asyncio.CancelledError:
+        logger.info('login_by_qrcode cancelled (client disconnected)')
+        raise
     except Exception:
         logger.exception('login_by_qrcode')
         return web.HTTPBadRequest(text="login failed")

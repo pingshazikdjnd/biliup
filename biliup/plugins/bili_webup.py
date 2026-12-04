@@ -132,6 +132,7 @@ class BiliWeb(UploadBase):
         video.dolby = self.dolby
         video.lossless_music = self.hires
         video.no_reprint = self.no_reprint
+        video.is_only_self = self.is_only_self
         video.charging_pay = self.charging_pay
         video.up_close_reply = self.up_close_reply
         video.up_selection_reply = self.up_selection_reply
@@ -796,6 +797,9 @@ class BiliBili:
                 user_weight = 1
             logger.info(f'用户权重: {user_weight}')
             submit_api = 'web'
+        if submit_api in ('app', 'b-cut-android'):
+            logger.warning(f"bili_web 插件仅支持 web 接口提交，忽略 submit_api={submit_api!r} 并回退到 web")
+            submit_api = 'web'
         ret = None
         if submit_api == 'web':
             ret = self.submit_web()
@@ -809,15 +813,20 @@ class BiliBili:
     def _build_submit_payload(self):
         payload = asdict(self.video)
         raw_extra = payload.pop('extra_fields', '')
+        parsed_extra = None
         if isinstance(raw_extra, str) and raw_extra.strip():
             try:
                 parsed = json.loads(raw_extra)
                 if isinstance(parsed, dict):
-                    payload.update(parsed)
+                    parsed_extra = parsed
             except json.JSONDecodeError:
                 logger.warning('忽略无法解析的 extra_fields: %r', raw_extra)
         elif isinstance(raw_extra, dict):
-            payload.update(raw_extra)
+            parsed_extra = raw_extra
+        if parsed_extra:
+            for k, v in parsed_extra.items():
+                if k not in payload or (k == 'is_only_self' and not payload[k]):
+                    payload[k] = v
         return payload
 
     def submit_web(self):
@@ -1013,6 +1022,7 @@ class Data:
     dolby: int = 0
     lossless_music: int = 0
     no_reprint: int = 0
+    is_only_self: int = 0
     charging_pay: int = 0
     extra_fields: Union[str, dict] = ''
     up_close_reply: bool = False

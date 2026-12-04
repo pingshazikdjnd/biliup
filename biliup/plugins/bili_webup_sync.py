@@ -742,9 +742,9 @@ class BiliBili:
                 raise RuntimeError("Access token is required, but account and access_token does not exist!")
             self.login_by_password(**self.account)
             self.store()
-        api = 'http://member.bilibili.com/x/vu/client/add?access_key=' + self.access_token
+        api = 'https://member.bilibili.com/x/vu/client/add?access_key=' + self.access_token
         if edit:
-            api = 'http://member.bilibili.com/x/vu/client/edit?access_key=' + self.access_token
+            api = 'https://member.bilibili.com/x/vu/client/edit?access_key=' + self.access_token
         logger.debug(f"client api submit: {post_data}")
         while True:
             ret = self.__session.post(api, timeout=5, json=post_data).json()

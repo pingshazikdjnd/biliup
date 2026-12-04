@@ -4,8 +4,8 @@ use m3u8_rs::Playlist;
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::time::Duration;
-use tracing::{debug, info, warn};
+use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn};
 use url::Url;
 
 use crate::client::StatelessClient;
@@ -55,7 +55,7 @@ pub async fn download(
         }
     };
     let mut previous_last_segment = 0;
-    let mut stale_polls: u32 = 0;
+    let mut last_progress = Instant::now();
     let mut parse_errors: u32 = 0;
     loop {
         if pl.segments.is_empty() {
@@ -64,7 +64,8 @@ pub async fn download(
         }
         let mut seq = pl.media_sequence;
         let mut downloaded_any = false;
-        for segment in &pl.segments {
+        let total_segments = pl.segments.len();
+        for (idx, segment) in pl.segments.iter().enumerate() {
             if seq > previous_last_segment {
                 if (previous_last_segment > 0) && (seq > (previous_last_segment + 1)) {
                     warn!("SEGMENT INFO SKIPPED");
@@ -83,7 +84,8 @@ pub async fn download(
                 .await?;
                 splitting.increase_size(length);
                 splitting.increase_time(Duration::from_secs(segment.duration.max(0.0) as u64));
-                if splitting.needed() {
+                let is_final_endlist_segment = pl.end_list && idx + 1 == total_segments;
+                if splitting.needed() && !is_final_endlist_segment {
                     ts_file.create_new()?;
                     splitting.reset();
                 }
@@ -97,12 +99,16 @@ pub async fn download(
             break;
         }
         let poll_interval = Duration::from_secs((pl.target_duration / 2).clamp(1, 5));
+        let stall_deadline = hls_stall_deadline(pl.target_duration);
         if downloaded_any {
-            stale_polls = 0;
+            last_progress = Instant::now();
         } else {
-            stale_polls += 1;
-            if stale_polls >= 30 {
-                warn!("HLS playlist stalled without new segments for {stale_polls} polls, stopping");
+            if last_progress.elapsed() >= stall_deadline {
+                warn!(
+                    "HLS playlist stalled without new segments for {:?} (target_duration={}s), stopping",
+                    last_progress.elapsed(),
+                    pl.target_duration
+                );
                 break;
             }
             tokio::time::sleep(poll_interval).await;
@@ -128,6 +134,10 @@ pub async fn download(
     }
     info!("Done...");
     Ok(())
+}
+
+fn hls_stall_deadline(target_duration_secs: u64) -> Duration {
+    Duration::from_secs(target_duration_secs.saturating_mul(3).clamp(120, 600))
 }
 
 async fn download_to_file(url: Url, client: &StatelessClient, out: &mut impl Write) -> Result<u64> {
@@ -159,13 +169,13 @@ impl TsFile {
         })
     }
 
-    fn flush_and_close(&mut self) -> bool {
+    fn flush_and_close(&mut self) -> std::io::Result<bool> {
         if let Some(mut writer) = self.buf_writer.take() {
-            let _ = writer.flush();
+            let flush_res = writer.flush();
             drop(writer);
-            true
+            flush_res.map(|()| true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -176,7 +186,7 @@ impl TsFile {
     }
 
     pub fn create_new(&mut self) -> std::io::Result<()> {
-        if self.flush_and_close() {
+        if self.flush_and_close()? {
             self.file.rename();
         }
         let path = self.file.create()?;
@@ -202,16 +212,29 @@ impl TsFile {
 
 impl Drop for TsFile {
     fn drop(&mut self) {
-        if self.flush_and_close() {
-            self.file.rename()
+        match self.flush_and_close() {
+            Ok(true) => self.file.rename(),
+            Ok(false) => {}
+            Err(err) => {
+                error!("Failed to flush TS file before finalizing: {err}");
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use anyhow::Result;
     use reqwest::Url;
+
+    #[test]
+    fn test_hls_stall_deadline_scales_with_target_duration() {
+        assert_eq!(hls_stall_deadline(2), Duration::from_secs(120));
+        assert_eq!(hls_stall_deadline(60), Duration::from_secs(180));
+        assert_eq!(hls_stall_deadline(180), Duration::from_secs(540));
+        assert_eq!(hls_stall_deadline(600), Duration::from_secs(600));
+    }
 
     #[test]
     fn test_url() -> Result<()> {

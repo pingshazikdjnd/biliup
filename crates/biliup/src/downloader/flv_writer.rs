@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-use tracing::info;
+use tracing::{error, info};
 
 const FLV_HEADER: [u8; 9] = [
     0x46, // 'F'
@@ -35,13 +35,13 @@ impl FlvFile {
         })
     }
 
-    fn flush_and_close(&mut self) -> bool {
+    fn flush_and_close(&mut self) -> std::io::Result<bool> {
         if let Some(mut writer) = self.buf_writer.take() {
-            let _ = writer.flush();
+            let flush_res = writer.flush();
             drop(writer);
-            true
+            flush_res.map(|()| true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -52,7 +52,7 @@ impl FlvFile {
     }
 
     pub fn create_new(&mut self) -> std::io::Result<()> {
-        if self.flush_and_close() {
+        if self.flush_and_close()? {
             self.file.rename();
         }
         let path = self.file.create()?;
@@ -111,8 +111,12 @@ impl FlvFile {
 
 impl Drop for FlvFile {
     fn drop(&mut self) {
-        if self.flush_and_close() {
-            self.file.rename()
+        match self.flush_and_close() {
+            Ok(true) => self.file.rename(),
+            Ok(false) => {}
+            Err(err) => {
+                error!("Failed to flush FLV file before finalizing: {err}");
+            }
         }
     }
 }

@@ -143,6 +143,14 @@ class TestP0P1FullstackFixes(unittest.TestCase):
             self.assertEqual(res["code"], 0)
             mock_web.assert_called_once()
 
+            # submit_client 必须使用 https:// 发送 access_key，不得明文 HTTP
+            bili.access_token = "tok123"
+            fake_session.post.return_value.json.return_value = {"code": 0}
+            bili.submit_client({"title": "t"}, edit=False)
+            self.assertTrue(fake_session.post.call_args.args[0].startswith("https://member.bilibili.com/x/vu/client/add"))
+            bili.submit_client({"title": "t"}, edit=True)
+            self.assertTrue(fake_session.post.call_args.args[0].startswith("https://member.bilibili.com/x/vu/client/edit"))
+
     def test_biliuprs_maps_alia_upload_line(self):
         import biliup.plugins.biliuprs as biliuprs_mod
 
@@ -157,6 +165,8 @@ class TestP0P1FullstackFixes(unittest.TestCase):
         self.assertEqual(mock_upload.call_args.kwargs.get("line"), "ALIA")
 
     def test_bili_webup_forwards_template_fields_live_cover_and_dtime(self):
+        from biliup.engine.upload import UploadBase
+        from biliup.plugins import bili_webup as webup_mod
         from biliup.plugins.bili_webup import BiliWeb, BiliBili, Data
 
         data = {
@@ -164,41 +174,74 @@ class TestP0P1FullstackFixes(unittest.TestCase):
             "url": "https://live.bilibili.com/1",
             "format_title": "标题",
             "live_cover_path": "cover/live.jpg",
-            "extra_fields": json.dumps({"is_only_self": 1, "custom_k": "v"}),
+            "extra_fields": json.dumps({"custom_k": "v", "title": "不应覆盖", "videos": []}),
         }
         up = BiliWeb(
             principal="主播A",
             data=data,
             copyright=2,
             copyright_source="自定义来源",
+            dtime=9000,  # 2.5 小时，应保留而不被 4 小时阈值清空
             dolby=1,
             hires=1,
             no_reprint=1,
             charging_pay=1,
             is_only_self=1,
+            submit_api="app",  # 应自动回退到 web 提交
         )
         self.assertEqual(up.cover_path, "cover/live.jpg")
         self.assertEqual(up.copyright_source, "自定义来源")
 
-        video = Data(
-            title="t",
-            dolby=1,
-            lossless_music=1,
-            no_reprint=1,
-            charging_pay=1,
-            extra_fields=data["extra_fields"],
-            dtime=int(time.time()) + 9000,  # 2.5 小时，应保留而不被 4 小时阈值清空
-        )
-        self.assertIsNotNone(video.dtime)
-        bili = BiliBili(video)
-        payload = bili._build_submit_payload()
+        captured = {}
+
+        class _FakeBiliBili(BiliBili):
+            def __init__(self, video):
+                super().__init__(video)
+                captured["video"] = video
+                captured["instance"] = self
+
+            def login(self, persistence_path, user_cookie):
+                pass
+
+            def upload_file(self, filepath, lines="AUTO", tasks=3):
+                return {"filename": "f1", "title": "part1", "desc": ""}
+
+            def cover_up(self, img):
+                captured["cover_img"] = img
+                return "http://i0.hdslb.com/cover.jpg"
+
+            def submit_web(self):
+                captured["payload"] = self._build_submit_payload()
+                return {"code": 0, "data": {"aid": 123}}
+
+        with patch.object(webup_mod, "BiliBili", _FakeBiliBili):
+            # mock geetest pre-check inside real BiliBili.submit
+            with patch.object(_FakeBiliBili, "_BiliBili__session", create=True):
+                fake_sess = MagicMock()
+                def _init_with_sess(orig_init):
+                    def _wrapped(self, video):
+                        orig_init(self, video)
+                        self._BiliBili__session = fake_sess
+                    return _wrapped
+                _FakeBiliBili.__init__ = _init_with_sess(_FakeBiliBili.__init__)
+                up.upload([UploadBase.FileInfo(video="v.flv", danmaku=None)])
+
+        payload = captured["payload"]
+        self.assertEqual(captured["cover_img"], "cover/live.jpg")
+        self.assertEqual(payload["source"], "自定义来源")
+        self.assertIsNotNone(payload["dtime"])
+        self.assertEqual(payload["dolby"], 1)
+        self.assertEqual(payload["lossless_music"], 1)
+        self.assertEqual(payload["no_reprint"], 1)
+        self.assertEqual(payload["charging_pay"], 1)
         self.assertEqual(payload["is_only_self"], 1)
         self.assertEqual(payload["custom_k"], "v")
+        # extra_fields 不得覆盖标准投稿字段
+        self.assertEqual(payload["title"], "标题")
+        self.assertEqual(len(payload["videos"]), 1)
         self.assertNotIn("extra_fields", payload)
-        self.assertEqual(payload["dolby"], 1)
-        self.assertEqual(payload["no_reprint"], 1)
 
-    def test_uploader_resolves_renamed_streamer_by_url_fallback(self):
+    def test_uploader_resolves_renamed_streamer_by_url_fallback_and_rejects_deleted(self):
         import biliup.uploader as uploader_mod
 
         url = "https://live.bilibili.com/54321"
@@ -217,23 +260,41 @@ class TestP0P1FullstackFixes(unittest.TestCase):
         self.assertEqual(data["format_title"], "直播标题-旧备注")
         self.assertEqual(ctx["uploader"], "Noop")
 
-    def test_naive_timerange_compares_in_local_time(self):
-        from biliup.common.util import check_timerange
-        from biliup.engine.download import get_duration
+        # 若主播已被彻底删除（备注和 url 均不存在），不得静默回退到全局配置投稿
+        with self.assertRaises(KeyError):
+            uploader_mod.fmt_title_and_desc({
+                "name": "已删除主播",
+                "url": "https://live.bilibili.com/99999",
+                "title": "标题",
+            })
 
-        now_local = datetime.datetime.now()
-        start_local = (now_local - datetime.timedelta(minutes=5)).replace(microsecond=0)
-        end_local = (now_local + datetime.timedelta(minutes=10)).replace(microsecond=0)
-        # 跳过午夜前后 10 分钟极端跨越以便断言
-        if start_local.date() == now_local.date() == end_local.date():
-            tr = json.dumps([start_local.isoformat(), end_local.isoformat()])
-            config.data["streamers"] = {"主播本地": {"time_range": tr}}
-            self.assertTrue(check_timerange("主播本地"))
-            dur = get_duration("01:00:00", tr)
-            h, m, s = map(int, dur.split(":"))
-            total_sec = h * 3600 + m * 60 + s
-            self.assertGreater(total_sec, 0)
-            self.assertLessEqual(total_sec, 11 * 60)
+    def test_naive_timerange_compares_in_local_time_and_respects_renamed_url(self):
+        import biliup.common.util as util_mod
+        import biliup.engine.download as dl_mod
+
+        fixed_tz = datetime.timezone(datetime.timedelta(hours=8))
+        fixed_now = datetime.datetime(2026, 5, 1, 10, 0, 0, tzinfo=fixed_tz)
+
+        class _FixedDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None:
+                    return fixed_now.astimezone(tz)
+                return fixed_now.replace(tzinfo=None)
+
+        tr_inside = json.dumps(["2026-05-01T09:55:00", "2026-05-01T10:10:00"])
+        tr_outside = json.dumps(["2026-05-01T12:00:00", "2026-05-01T13:00:00"])
+        config.data["streamers"] = {
+            "主播本地": {"url": "https://live.bilibili.com/100", "time_range": tr_inside},
+            "改名后主播": {"url": "https://live.bilibili.com/200", "time_range": tr_outside},
+        }
+        with patch.object(util_mod, "datetime", _FixedDateTime), \
+             patch.object(dl_mod, "datetime", _FixedDateTime):
+            self.assertTrue(util_mod.check_timerange("主播本地"))
+            # 改名后按旧备注 + url 查询仍应遵守新配置的 time_range，不越界录制
+            self.assertFalse(util_mod.check_timerange("改名前旧备注", url="https://live.bilibili.com/200"))
+            dur = dl_mod.get_duration("01:00:00", tr_inside)
+            self.assertEqual(dur, "00:10:00")
 
     def test_windows_reload_shuts_down_logging_and_closes_fds(self):
         import biliup.common.reload as reload_mod
@@ -310,6 +371,35 @@ class TestP0P1FullstackFixes(unittest.TestCase):
         self.assertTrue(fake_proc.joined)
         self.assertTrue(fake_parent.closed)
         self.assertNotIn(fake_proc, web_mod._active_qr_procs)
+
+        # 验证断开客户端连接时也能主动取消并终止子进程，且目标位于独立 import-safe 模块
+        self.assertEqual(web_mod.qr_login_worker.__module__, "biliup.common.qr_worker")
+        fake_proc2 = _FakeProc()
+        fake_parent2 = _FakeConn()
+        fake_child2 = _FakeConn()
+        fake_ctx2 = MagicMock()
+        fake_ctx2.Pipe.return_value = (fake_parent2, fake_child2)
+        fake_ctx2.Process.return_value = fake_proc2
+
+        class _ClosingTransport:
+            def __init__(self):
+                self.calls = 0
+
+            def is_closing(self):
+                self.calls += 1
+                return self.calls >= 2
+
+        fake_req = SimpleNamespace(transport=_ClosingTransport())
+
+        async def _run_disconnect():
+            with patch.object(web_mod.multiprocessing, "get_context", return_value=fake_ctx2):
+                with self.assertRaises(asyncio.CancelledError):
+                    await web_mod._run_qrcode_login("{}", timeout=30.0, request=fake_req)
+
+        asyncio.run(_run_disconnect())
+        self.assertTrue(fake_proc2.terminated)
+        self.assertTrue(fake_proc2.joined)
+        self.assertNotIn(fake_proc2, web_mod._active_qr_procs)
 
 
 if __name__ == "__main__":

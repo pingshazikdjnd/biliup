@@ -54,9 +54,22 @@ client = _RetryingAsyncClient(
 loop = asyncio.get_running_loop()
 
 
-def check_timerange(name):
+def check_timerange(name, url=None, fallback_time_range=None):
     try:
-        time_range_str = config['streamers'].get(name, {}).get('time_range')
+        streamers = config.get('streamers') or {}
+        streamer_cfg = streamers.get(name)
+        if not isinstance(streamer_cfg, dict) and url:
+            for candidate in streamers.values():
+                if not isinstance(candidate, dict):
+                    continue
+                cand_url = candidate.get('url')
+                if cand_url == url or (isinstance(cand_url, (list, tuple, set)) and url in cand_url):
+                    streamer_cfg = candidate
+                    break
+        if isinstance(streamer_cfg, dict):
+            time_range_str = streamer_cfg.get('time_range')
+        else:
+            time_range_str = fallback_time_range
         if not time_range_str:
             return True
         time_range = json.loads(time_range_str)

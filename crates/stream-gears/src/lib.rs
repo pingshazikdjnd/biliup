@@ -62,7 +62,6 @@ fn download_with_callback(
     proxy: Option<String>,
 ) -> PyResult<()> {
     py.allow_threads(|| {
-        let map = construct_headers(header_map);
         // 输出到控制台中
         // use of deprecated function `time::util::local_offset::set_soundness`: no longer needed; TZ is refreshed manually
         // unsafe {
@@ -116,6 +115,7 @@ fn download_with_callback(
 
         let collector = formatting_layer.with(file_layer);
         tracing::subscriber::with_default(collector, || -> PyResult<()> {
+            let map = construct_headers(header_map);
             match biliup::downloader::download(
                 url,
                 map,

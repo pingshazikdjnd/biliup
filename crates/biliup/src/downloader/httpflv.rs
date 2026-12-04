@@ -233,7 +233,10 @@ pub(crate) async fn parse_flv(
     if let Err(flush_err) =
         flush_tags_cache(&mut out, &mut flv_tags_cache, &mut segment, &mut prev_timestamp)
     {
-        warn!("Failed to flush trailing FLV tags cache: {flush_err}");
+        if loop_result.is_ok() {
+            return Err(flush_err.into());
+        }
+        warn!("Failed to flush trailing FLV tags cache after read error: {flush_err}");
     }
 
     loop_result

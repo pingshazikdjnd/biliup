@@ -21,7 +21,7 @@ from .database.db import get_stream_info_by_filename, SessionLocal
 from .downloader import biliup_download
 from .engine.event import Event
 from .engine.upload import UploadBase
-from .uploader import upload, fmt_title_and_desc
+from .uploader import upload, fmt_title_and_desc, resolve_streamer_entry
 
 PRE_DOWNLOAD = 'pre_download'
 DOWNLOAD = 'download'
@@ -174,25 +174,15 @@ def pre_processor(name, url):
             }, ensure_ascii=False))
     except Exception:
         with NamedLock('download_dispatch'):
-            url_status[url] = 0 if check_timerange(name) else 2
+            url_status[url] = 0 if check_timerange(name, url=url) else 2
             pending_download_urls.discard(url)
         raise
     yield Event(DOWNLOAD, (name, url))
 
 
 def _resolve_streamer_entry(name: str, url: str = None):
-    streamers = config.get('streamers') or {}
-    cfg = streamers.get(name)
-    if isinstance(cfg, dict):
-        return name, cfg
-    if url:
-        for cand_name, candidate in streamers.items():
-            if not isinstance(candidate, dict):
-                continue
-            cand_url = candidate.get('url')
-            if cand_url == url or (isinstance(cand_url, (list, tuple, set)) and url in cand_url):
-                return cand_name, candidate
-    return name, {}
+    resolved_name, cfg = resolve_streamer_entry(name, url)
+    return resolved_name, (cfg if cfg is not None else {})
 
 
 def _get_streamer_cfg_by_name_or_url(name: str, url: str = None) -> dict:
@@ -228,7 +218,11 @@ def process(name, url):
         with NamedLock('download_dispatch'):
             url_status[url] = 1
             pending_download_urls.discard(url)
-        stream_info = biliup_download(name, url, _get_streamer_cfg_by_name_or_url(name, url).copy())
+        _, streamer_cfg = resolve_streamer_entry(name, url)
+        if streamer_cfg is None:
+            logger.warning(f"主播配置不存在（可能已被删除），跳过下载: {name} - {url}")
+            return
+        stream_info = biliup_download(name, url, streamer_cfg.copy())
         _run_downloaded_processor(stream_info)
         if stream_info.get('disk_soft_triggered'):
             _mark_pending_soft_upload(stream_info.get('url') or url)
@@ -240,7 +234,7 @@ def process(name, url):
     finally:
         # 下载结束
         with NamedLock('download_dispatch'):
-            url_status[url] = 0 if check_timerange(name) else 2
+            url_status[url] = 0 if check_timerange(name, url=url) else 2
             pending_download_urls.discard(url)
     if upload_stream_info is not None:
         yield Event(UPLOAD, (upload_stream_info,))
