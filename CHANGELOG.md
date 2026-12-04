@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.2.3
+
+### Patch Changes
+
+- fix: 修复全栈 P0/P1 稳定性与配置契约 Bug（stream-gears、边录边传、WebUI 与扫码登录） (#33)
+
 ## 1.2.2
 
 ### Patch Changes

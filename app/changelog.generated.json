@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.2.3",
+    "tag": "v1.2.3",
+    "date": "2026-12-05",
+    "items": [
+      {
+        "kind": "fix",
+        "title": "修复全栈 P0/P1 稳定性与配置契约 Bug（stream-gears、边录边传、WebUI 与扫码登录） (#33)"
+      }
+    ]
+  },
+  {
     "version": "1.2.2",
     "tag": "v1.2.2",
     "date": "2026-12-04",
