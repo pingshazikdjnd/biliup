@@ -62,7 +62,9 @@ export default function Add() {
                 copyright: values.copyright,
                 id: values.id,
                 copyright_source: values.copyright_source ?? '',
-                tid: values?.tid?.[1],
+                tid: Array.isArray(values?.tid)
+                  ? (values.tid[1] ?? values.tid[0])
+                  : values?.tid,
                 cover_path: values.cover_path ?? '',
                 title: values.title ?? '',
                 description: values.description ?? '',
@@ -79,8 +81,8 @@ export default function Add() {
                 is_only_self: values.is_only_self ? 1 : 0,
                 mission_id: values.mission_id,
                 dtime: values.isDtime ? values?.dtime : null,
-                credits: values.credits,
-                uploader: values.uploader,
+                credits: values.credits ?? null,
+                uploader: values.uploader ?? null,
                 extra_fields: values.extra_fields ?? '',
                 section_id: values.section_id ?? null,
               }

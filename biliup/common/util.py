@@ -54,9 +54,22 @@ client = _RetryingAsyncClient(
 loop = asyncio.get_running_loop()
 
 
-def check_timerange(name):
+def check_timerange(name, url=None, fallback_time_range=None):
     try:
-        time_range_str = config['streamers'].get(name, {}).get('time_range')
+        streamers = config.get('streamers') or {}
+        streamer_cfg = streamers.get(name)
+        if not isinstance(streamer_cfg, dict) and url:
+            for candidate in streamers.values():
+                if not isinstance(candidate, dict):
+                    continue
+                cand_url = candidate.get('url')
+                if cand_url == url or (isinstance(cand_url, (list, tuple, set)) and url in cand_url):
+                    streamer_cfg = candidate
+                    break
+        if isinstance(streamer_cfg, dict):
+            time_range_str = streamer_cfg.get('time_range')
+        else:
+            time_range_str = fallback_time_range
         if not time_range_str:
             return True
         time_range = json.loads(time_range_str)
@@ -65,13 +78,22 @@ def check_timerange(name):
 
         start_dt = datetime.fromisoformat(time_range[0].replace('Z', '+00:00'))
         end_dt = datetime.fromisoformat(time_range[1].replace('Z', '+00:00'))
-        start = (start_dt.astimezone(timezone.utc) if start_dt.tzinfo is not None else start_dt).time()
-        end = (end_dt.astimezone(timezone.utc) if end_dt.tzinfo is not None else end_dt).time()
+        if start_dt.tzinfo is not None or end_dt.tzinfo is not None:
+            local_tz = datetime.now().astimezone().tzinfo
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=local_tz)
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=local_tz)
+            start = start_dt.astimezone(timezone.utc).time()
+            end = end_dt.astimezone(timezone.utc).time()
+            now = datetime.now(timezone.utc).time()
+        else:
+            start = start_dt.time()
+            end = end_dt.time()
+            now = datetime.now().time()
     except Exception as e:
         logger.error(f'parsing time range {e}')
         return True
-
-    now = datetime.now(timezone.utc).time()
 
     # Normal interval (e.g. 16:00 → 20:00)
     if start <= end:

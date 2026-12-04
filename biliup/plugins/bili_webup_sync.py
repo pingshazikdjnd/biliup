@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import queue
+import tempfile
 import urllib.parse
 from dataclasses import asdict, dataclass, field, InitVar
 from json import JSONDecodeError
@@ -130,7 +131,7 @@ class BiliWebAsync(UploadBase):
             video_upload_queue = queue.SimpleQueue()
 
             t = threading.Thread(target=bili.upload_stream, args=(video_upload_queue,
-                                 file_name, total_size, self.lines, videos, stop_event, file_name_callback), daemon=True, name=f"upload_{file_index}")
+                                 file_name, total_size, self.lines, videos, stop_event, file_name_callback, self.submit_api), daemon=True, name=f"upload_{file_index}")
             thread_list.append(t)
             t.start()
 
@@ -239,22 +240,29 @@ class BiliBili:
 
     def login(self, persistence_path, user_cookie):
         self.persistence_path = user_cookie
-        if os.path.isfile(user_cookie):
+        if user_cookie and os.path.isfile(user_cookie):
             print('使用持久化内容上传')
             self.load()
+        elif not self.account:
+            raise FileNotFoundError(user_cookie)
         if self.cookies:
             try:
                 self.login_by_cookies(self.cookies)
-            except:
+                return
+            except Exception:
                 logger.exception('login error')
+                if not self.account:
+                    raise
                 self.login_by_password(**self.account)
         else:
+            if not self.account:
+                raise RuntimeError(f'Cookie invalid or empty: {user_cookie}')
             self.login_by_password(**self.account)
         self.store()
 
     def load(self):
         try:
-            with open(self.persistence_path) as f:
+            with open(self.persistence_path, encoding='utf-8') as f:
                 self.cookies = json.load(f)
 
                 self.access_token = self.cookies['token_info']['access_token']
@@ -263,11 +271,33 @@ class BiliBili:
             logger.exception('加载cookie出错')
 
     def store(self):
-        with open(self.persistence_path, "w") as f:
-            json.dump({**self.cookies,
-                       'access_token': self.access_token,
-                       'refresh_token': self.refresh_token
-                       }, f)
+        target_dir = os.path.dirname(os.path.abspath(self.persistence_path))
+        os.makedirs(target_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix='.cookie_', suffix='.tmp', dir=target_dir)
+        try:
+            if os.name == 'posix':
+                os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding='utf-8') as f:
+                fd = None
+                json.dump({**(self.cookies or {}),
+                           'access_token': self.access_token,
+                           'refresh_token': self.refresh_token
+                           }, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.persistence_path)
+            tmp_path = None
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path is not None and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def login_by_password(self, username, password):
         print('使用账号上传')
@@ -476,6 +506,7 @@ class BiliBili:
         semaphore = threading.Semaphore(max_workers)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = []
+            chunk_failed = False
             for index, chunk in enumerate(self.queue_reader_generator(stream_queue, chunk_size, total_size)):
                 if not chunk:
                     break
@@ -503,11 +534,18 @@ class BiliBili:
 
                 for f in list(futures):
                     if f.done():
+                        if f.result() is None:
+                            chunk_failed = True
                         futures.remove(f)
 
-                # 等待所有分片上传完成，并按顺序收集结果
+                # 等待所有分片上传完成，并检查失败分片
             for future in concurrent.futures.as_completed(futures):
-                pass
+                if future.result() is None:
+                    chunk_failed = True
+
+            if chunk_failed:
+                logger.error(f"{file_name} 存在上传失败的分片，中止合并")
+                return None
 
             results = [{
                 "partNumber": i + 1,
@@ -622,7 +660,6 @@ class BiliBili:
                     yield bytes(current_buffer)
                     chunks_yielded += 1
                     remaining_chunks -= 1
-                break
                 logger.info(f"还差 {remaining_chunks} 个完整包")
 
                 # 输出剩余的全0块
@@ -656,18 +693,21 @@ class BiliBili:
 
         self.__session.get('https://member.bilibili.com/x/geetest/pre/add', timeout=5)
 
-        if submit_api is None:
+        if submit_api in (None, ''):
             total_info = self.myinfo()
             if total_info.get('data') is None:
                 logger.error(total_info)
-            total_info = total_info.get('data')
-            if total_info['level'] > 3 and total_info['follower'] > 1000:
+            total_info = total_info.get('data') or {}
+            if total_info.get('level', 0) > 3 and total_info.get('follower', 0) > 1000:
                 user_weight = 2
             else:
                 user_weight = 1
             logger.info(f'推测的用户权重: {user_weight}')
             # submit_api = 'web' if user_weight == 2 else 'client'
             # web 目前（2025-01-26）全量分p功能
+            submit_api = 'web'
+        elif submit_api not in ('web', 'client'):
+            logger.warning(f'bili_web_sync 不支持 submit_api={submit_api!r}，自动回退为 web 接口提交')
             submit_api = 'web'
         ret = None
         if submit_api == 'web':
@@ -702,9 +742,9 @@ class BiliBili:
                 raise RuntimeError("Access token is required, but account and access_token does not exist!")
             self.login_by_password(**self.account)
             self.store()
-        api = 'http://member.bilibili.com/x/vu/client/add?access_key=' + self.access_token
+        api = 'https://member.bilibili.com/x/vu/client/add?access_key=' + self.access_token
         if edit:
-            api = 'http://member.bilibili.com/x/vu/client/edit?access_key=' + self.access_token
+            api = 'https://member.bilibili.com/x/vu/client/edit?access_key=' + self.access_token
         logger.debug(f"client api submit: {post_data}")
         while True:
             ret = self.__session.post(api, timeout=5, json=post_data).json()

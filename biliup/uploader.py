@@ -29,6 +29,30 @@ def merge_dict(*dicts):
             result.update(d)
     return result
 
+def resolve_streamer_entry(name, url=None):
+    """优先按主播备注查找配置；若录制/上传期间备注被改名则按 url 回退匹配。未找到时返回 (name, None)。"""
+    streamers = config.get('streamers') or {}
+    cfg = streamers.get(name)
+    if isinstance(cfg, dict):
+        return name, cfg
+    if url:
+        for cand_name, candidate in streamers.items():
+            if not isinstance(candidate, dict):
+                continue
+            cand_url = candidate.get('url')
+            if cand_url == url or (isinstance(cand_url, (list, tuple, set)) and url in cand_url):
+                return cand_name, candidate
+    return name, None
+
+
+def _resolve_streamer_cfg(name, url=None):
+    """返回匹配到的主播配置；若主播已被删除（备注与 url 均不存在），抛出 KeyError 避免误用全局默认账号投稿。"""
+    _, cfg = resolve_streamer_entry(name, url)
+    if cfg is None:
+        raise KeyError(f"Streamer {name!r} not found in config")
+    return cfg
+
+
 def upload(data, target_files=None):
     """
     上传入口
@@ -39,7 +63,7 @@ def upload(data, target_files=None):
     """
     try:
         index = data['name']
-        streamer_cfg = config['streamers'][index]
+        streamer_cfg = _resolve_streamer_cfg(index, data.get('url'))
         context = {
             **config,
             **{
@@ -178,11 +202,12 @@ def fmt_title_and_desc(data):
     :return: {name,url,date,format_title}
     """
     index = data['name']
+    streamer_cfg = _resolve_streamer_cfg(index, data.get('url'))
     context = {
         **config,
         **{
             k: v
-            for k, v in config['streamers'][index].items()
+            for k, v in streamer_cfg.items()
             if v is not None and not (v == '' and k in _INHERIT_IF_EMPTY_KEYS)
         },
     }

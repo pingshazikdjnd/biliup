@@ -166,7 +166,8 @@ def _restart_process():
         os.execv(cmd[0], cmd)
     else:
         _cleanup_own_pidfile()
-        subprocess.Popen(cmd)
+        logging.shutdown()
+        subprocess.Popen(cmd, close_fds=True)
 
 
 def is_docker():

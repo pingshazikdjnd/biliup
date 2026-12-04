@@ -318,6 +318,8 @@ def stream_gears_upload(ex_conn, lines, *args, **kwargs):
             kwargs['line'] = stream_gears.UploadLine.Txa
         elif lines == 'bldsa':
             kwargs['line'] = stream_gears.UploadLine.Bldsa
+        elif lines == 'alia':
+            kwargs['line'] = stream_gears.UploadLine.Alia
 
         stream_gears.upload(*args, **kwargs)
     except Exception as e:

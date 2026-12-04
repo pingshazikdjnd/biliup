@@ -346,7 +346,7 @@ const Global: React.FC = () => {
         <Form.Select
           field="submit_api"
           label="提交接口（submit_api）"
-          extraText="B站投稿提交接口，默认为自动选择。"
+          extraText="B站投稿提交接口，默认为自动选择。注意：biliup-rs 仅支持 app / b-cut-android；bili_web 仅支持 web；sync-downloader（边录边传）支持 web / client。"
           style={{ width: '100%' }}
           fieldStyle={{
             alignSelf: 'stretch',
@@ -356,7 +356,10 @@ const Global: React.FC = () => {
         >
           <Form.Select.Option value="app">安卓APP（app）</Form.Select.Option>
           <Form.Select.Option value="b-cut-android">BCut安卓APP（b-cut-android）</Form.Select.Option>
-          <Form.Select.Option value="web">网页（web）</Form.Select.Option>
+          <Form.Select.Option value="web">网页（web，bili_web / 边录边传生效）</Form.Select.Option>
+          {isSyncDownloader && (
+            <Form.Select.Option value="client">客户端（client，仅边录边传）</Form.Select.Option>
+          )}
         </Form.Select>
         <Form.Select
           field="lines"

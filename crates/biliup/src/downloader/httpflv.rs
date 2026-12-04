@@ -24,6 +24,26 @@ pub async fn download(connection: Connection, file: LifecycleFile, segment: Segm
     }
 }
 
+fn flush_tags_cache(
+    out: &mut FlvFile,
+    flv_tags_cache: &mut Vec<(TagHeader, Bytes, Bytes)>,
+    segment: &mut Segmentable,
+    prev_timestamp: &mut u32,
+) -> std::io::Result<()> {
+    for (tag_header, flv_tag_data, previous_tag_size_bytes) in flv_tags_cache.drain(..) {
+        if tag_header.timestamp < *prev_timestamp {
+            warn!(
+                "Non-monotonous DTS in output stream; previous: {}, current: {};",
+                *prev_timestamp, tag_header.timestamp
+            );
+        }
+        out.write_tag(&tag_header, &flv_tag_data, &previous_tag_size_bytes)?;
+        segment.increase_size(11u64 + tag_header.data_size as u64 + 4u64);
+        *prev_timestamp = tag_header.timestamp;
+    }
+    Ok(())
+}
+
 pub(crate) async fn parse_flv(
     mut connection: Connection,
     file: LifecycleFile,
@@ -41,172 +61,185 @@ pub(crate) async fn parse_flv(
     let mut h264_sequence_header: Option<(TagHeader, Bytes, Bytes)> = None;
     let mut prev_timestamp = 0;
     let mut create_new = false;
-    loop {
-        let tag_header_bytes = connection.read_frame(11).await?;
-        if tag_header_bytes.is_empty() {
-            // let mut rdr = Cursor::new(tag_header_bytes);
-            // println!("{}", rdr.read_u32::<BigEndian>().unwrap());
-            break;
-        }
 
-        let (_, tag_header) = map_parse_err(tag_header(&tag_header_bytes), "tag header")?;
-        // write_tag_header(&mut out, &tag_header)?;
-
-        let bytes = connection.read_frame(tag_header.data_size as usize).await?;
-        let previous_tag_size = connection.read_frame(4).await?;
-        // out.write(&bytes)?;
-        let (i, flv_tag_data) = map_parse_err(
-            tag_data(tag_header.tag_type, tag_header.data_size as usize)(&bytes),
-            "tag data",
-        )?;
-        let flv_tag = match flv_tag_data {
-            TagData::Audio(audio_data) => {
-                let packet_type = if audio_data.sound_format == SoundFormat::AAC {
-                    let (_, packet_header) = aac_audio_packet_header(audio_data.sound_data)
-                        .expect("Error in parsing aac audio packet header.");
-                    if packet_header.packet_type == AACPacketType::SequenceHeader {
-                        if aac_sequence_header.is_some() {
-                            warn!("Unexpected aac sequence header tag. {tag_header:?}");
-                            // panic!("Unexpected aac_sequence_header tag.");
-                            // create_new = true;
-                        }
-                        aac_sequence_header =
-                            Some((tag_header, bytes.clone(), previous_tag_size.clone()))
-                    }
-                    Some(packet_header.packet_type)
-                } else {
-                    None
-                };
-
-                FlvTag {
-                    header: tag_header,
-                    data: TagDataHeader::Audio {
-                        sound_format: audio_data.sound_format,
-                        sound_rate: audio_data.sound_rate,
-                        sound_size: audio_data.sound_size,
-                        sound_type: audio_data.sound_type,
-                        packet_type,
-                    },
-                }
+    let loop_result: crate::downloader::error::Result<()> = async {
+        loop {
+            let tag_header_bytes = connection.read_frame(11).await?;
+            if tag_header_bytes.len() < 11 {
+                break;
             }
-            TagData::Video(video_data) => {
-                let (packet_type, composition_time) = if CodecId::H264 == video_data.codec_id {
-                    let (_, avc_video_header) = avc_video_packet_header(video_data.video_data)
-                        .expect("Error in parsing avc video packet header.");
-                    if avc_video_header.packet_type == AVCPacketType::SequenceHeader {
-                        if let Some((_, binary_data, _)) = &h264_sequence_header {
-                            warn!("Unexpected h264 sequence header tag. {tag_header:?}");
-                            if bytes != binary_data {
-                                create_new = true;
-                                warn!("Different h264 sequence header tag. {tag_header:?}");
+
+            let (_, tag_header) = map_parse_err(tag_header(&tag_header_bytes), "tag header")?;
+            let data_size = tag_header.data_size as usize;
+
+            let bytes = connection.read_frame(data_size).await?;
+            if bytes.len() < data_size {
+                break;
+            }
+            let previous_tag_size = connection.read_frame(4).await?;
+            if previous_tag_size.len() < 4 {
+                break;
+            }
+
+            let (i, flv_tag_data) = map_parse_err(
+                tag_data(tag_header.tag_type, data_size)(&bytes),
+                "tag data",
+            )?;
+            let flv_tag = match flv_tag_data {
+                TagData::Audio(audio_data) => {
+                    let packet_type = if audio_data.sound_format == SoundFormat::AAC {
+                        let (_, packet_header) = map_parse_err(
+                            aac_audio_packet_header(audio_data.sound_data),
+                            "aac audio packet header",
+                        )?;
+                        if packet_header.packet_type == AACPacketType::SequenceHeader {
+                            if aac_sequence_header.is_some() {
+                                warn!("Unexpected aac sequence header tag. {tag_header:?}");
                             }
+                            aac_sequence_header =
+                                Some((tag_header, bytes.clone(), previous_tag_size.clone()))
                         }
-                        h264_sequence_header =
-                            Some((tag_header, bytes.clone(), previous_tag_size.clone()))
-                    }
-                    (
-                        Some(avc_video_header.packet_type),
-                        Some(avc_video_header.composition_time),
-                    )
-                } else {
-                    (None, None)
-                };
+                        Some(packet_header.packet_type)
+                    } else {
+                        None
+                    };
 
+                    FlvTag {
+                        header: tag_header,
+                        data: TagDataHeader::Audio {
+                            sound_format: audio_data.sound_format,
+                            sound_rate: audio_data.sound_rate,
+                            sound_size: audio_data.sound_size,
+                            sound_type: audio_data.sound_type,
+                            packet_type,
+                        },
+                    }
+                }
+                TagData::Video(video_data) => {
+                    let (packet_type, composition_time) = if CodecId::H264 == video_data.codec_id {
+                        let (_, avc_video_header) = map_parse_err(
+                            avc_video_packet_header(video_data.video_data),
+                            "avc video packet header",
+                        )?;
+                        if avc_video_header.packet_type == AVCPacketType::SequenceHeader {
+                            if let Some((_, binary_data, _)) = &h264_sequence_header {
+                                warn!("Unexpected h264 sequence header tag. {tag_header:?}");
+                                if bytes != binary_data {
+                                    create_new = true;
+                                    warn!("Different h264 sequence header tag. {tag_header:?}");
+                                }
+                            }
+                            h264_sequence_header =
+                                Some((tag_header, bytes.clone(), previous_tag_size.clone()))
+                        }
+                        (
+                            Some(avc_video_header.packet_type),
+                            Some(avc_video_header.composition_time),
+                        )
+                    } else {
+                        (None, None)
+                    };
+
+                    FlvTag {
+                        header: tag_header,
+                        data: TagDataHeader::Video {
+                            frame_type: video_data.frame_type,
+                            codec_id: video_data.codec_id,
+                            packet_type,
+                            composition_time,
+                        },
+                    }
+                }
+                TagData::Script => {
+                    let tag_data = match map_parse_err(script_data(i), "script tag") {
+                        Ok((_, td)) => td,
+                        Err(e) => {
+                            warn!("Skipping malformed script tag: {e}");
+                            flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                            continue;
+                        }
+                    };
+                    if on_meta_data.is_some() {
+                        warn!("Unexpected script tag. {tag_header:?}");
+                    }
+                    on_meta_data = Some((tag_header, bytes.clone(), previous_tag_size.clone()));
+
+                    FlvTag {
+                        header: tag_header,
+                        data: TagDataHeader::Script(tag_data),
+                    }
+                }
+            };
+            match &flv_tag {
                 FlvTag {
-                    header: tag_header,
-                    data: TagDataHeader::Video {
-                        frame_type: video_data.frame_type,
-                        codec_id: video_data.codec_id,
-                        packet_type,
-                        composition_time,
-                    },
-                }
-            }
-            TagData::Script => {
-                let (_, tag_data) = script_data(i).expect("Error in parsing script tag.");
-                if on_meta_data.is_some() {
-                    warn!("Unexpected script tag. {tag_header:?}");
-                }
-                on_meta_data = Some((tag_header, bytes.clone(), previous_tag_size.clone()));
-
-                let flv_tag = FlvTag {
-                    header: tag_header,
-                    data: TagDataHeader::Script(tag_data),
-                };
-                flv_tag
-            }
-        };
-        match &flv_tag {
-            FlvTag {
-                data:
-                    TagDataHeader::Video {
-                        frame_type: FrameType::Key,
-                        ..
-                    },
-                ..
-            } => {
-                let timestamp = flv_tag.header.timestamp as u64;
-                if prev_timestamp == 0 && timestamp != 0 {
-                    segment.set_start_time(Duration::from_millis(timestamp));
-                }
-                segment.set_time_position(Duration::from_millis(timestamp));
-                for (tag_header, flv_tag_data, previous_tag_size_bytes) in &flv_tags_cache {
-                    if tag_header.timestamp < prev_timestamp {
-                        warn!(
-                            "Non-monotonous DTS in output stream; previous: {prev_timestamp}, current: {};",
-                            tag_header.timestamp
-                        );
+                    data:
+                        TagDataHeader::Video {
+                            frame_type: FrameType::Key,
+                            ..
+                        },
+                    ..
+                } => {
+                    let timestamp = flv_tag.header.timestamp as u64;
+                    if prev_timestamp == 0 && timestamp != 0 {
+                        segment.set_start_time(Duration::from_millis(timestamp));
                     }
-                    out.write_tag(tag_header, flv_tag_data, previous_tag_size_bytes)?;
-                    segment.increase_size((11 + tag_header.data_size + 4) as u64);
-                    // downloaded_size += (11 + tag_header.data_size + 4) as u64;
-                    prev_timestamp = tag_header.timestamp
-                    // println!("{downloaded_size}");
-                }
-                flv_tags_cache.clear();
+                    segment.set_time_position(Duration::from_millis(timestamp));
+                    flush_tags_cache(&mut out, &mut flv_tags_cache, &mut segment, &mut prev_timestamp)?;
 
-                if segment.needed() || create_new {
-                    segment.set_start_time(Duration::from_millis(timestamp));
-                    segment.set_size_position(9 + 4);
+                    if segment.needed() || create_new {
+                        segment.set_start_time(Duration::from_millis(timestamp));
+                        segment.set_size_position(9 + 4);
 
-                    let (meta_header, meta_bytes, previous_meta_tag_size) =
-                        on_meta_data.as_ref().expect("on_meta_data does not exist");
-                    // onMetaData
-                    flv_tags_cache.push((
-                        *meta_header,
-                        meta_bytes.clone(),
-                        previous_meta_tag_size.clone(),
-                    ));
-                    // AACSequenceHeader
-                    let aac_sequence_header = aac_sequence_header
-                        .as_ref()
-                        .expect("aac_sequence_header does not exist");
-                    flv_tags_cache.push((
-                        aac_sequence_header.0,
-                        aac_sequence_header.1.clone(),
-                        aac_sequence_header.2.clone(),
-                    ));
-                    if !create_new {
-                        // H264SequenceHeader
-                        flv_tags_cache.push(
-                            h264_sequence_header
-                                .as_ref()
-                                .expect("h264_sequence_header does not exist")
-                                .clone(),
-                        );
+                        if let Some((meta_header, meta_bytes, previous_meta_tag_size)) =
+                            on_meta_data.as_ref()
+                        {
+                            // onMetaData
+                            flv_tags_cache.push((
+                                *meta_header,
+                                meta_bytes.clone(),
+                                previous_meta_tag_size.clone(),
+                            ));
+                        }
+                        if let Some(aac_header) = aac_sequence_header.as_ref() {
+                            // AACSequenceHeader
+                            flv_tags_cache.push((
+                                aac_header.0,
+                                aac_header.1.clone(),
+                                aac_header.2.clone(),
+                            ));
+                        }
+                        if !create_new
+                            && let Some(h264_header) = h264_sequence_header.as_ref()
+                        {
+                            // H264SequenceHeader
+                            flv_tags_cache.push(h264_header.clone());
+                        }
+                        info!("{} splitting.{segment:?}", out.file.file_name);
+                        out.create_new()?;
+                        create_new = false;
                     }
-                    info!("{} splitting.{segment:?}", out.file.file_name);
-                    out.create_new()?;
-                    create_new = false;
+                    flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
                 }
-                flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
-            }
-            _ => {
-                flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                _ => {
+                    flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    // 无论正常 EOF 还是中途断流，都将最后一个 GOP 缓存刷入当前分段避免丢尾帧
+    if let Err(flush_err) =
+        flush_tags_cache(&mut out, &mut flv_tags_cache, &mut segment, &mut prev_timestamp)
+    {
+        if loop_result.is_ok() {
+            return Err(flush_err.into());
+        }
+        warn!("Failed to flush trailing FLV tags cache after read error: {flush_err}");
+    }
+
+    loop_result
 }
 
 pub fn map_parse_err<'a, T>(
@@ -219,12 +252,14 @@ pub fn map_parse_err<'a, T>(
             msg.to_string(),
             needed,
         )),
-        Err(Err::Error(e)) => {
-            panic!("parse {msg} err: {e:?}")
-        }
-        Err(Err::Failure(f)) => {
-            panic!("{msg} Failure: {f:?}")
-        }
+        Err(Err::Error(e)) => Err(crate::downloader::error::Error::Custom(format!(
+            "parse {msg} err: {:?}",
+            e.code
+        ))),
+        Err(Err::Failure(f)) => Err(crate::downloader::error::Error::Custom(format!(
+            "{msg} failure: {:?}",
+            f.code
+        ))),
     }
 }
 
@@ -322,5 +357,15 @@ mod tests {
         // download(
         //     "test.flv")?;
         Ok(())
+    }
+
+    #[test]
+    fn test_map_parse_err_returns_err_instead_of_panicking() {
+        let err: nom::IResult<&[u8], ()> = Err(nom::Err::Error(nom::error::Error::new(
+            &b"bad"[..],
+            nom::error::ErrorKind::Tag,
+        )));
+        let res = super::map_parse_err(err, "tag header");
+        assert!(res.is_err());
     }
 }

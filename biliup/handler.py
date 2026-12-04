@@ -21,7 +21,7 @@ from .database.db import get_stream_info_by_filename, SessionLocal
 from .downloader import biliup_download
 from .engine.event import Event
 from .engine.upload import UploadBase
-from .uploader import upload, fmt_title_and_desc
+from .uploader import upload, fmt_title_and_desc, resolve_streamer_entry
 
 PRE_DOWNLOAD = 'pre_download'
 DOWNLOAD = 'download'
@@ -174,17 +174,27 @@ def pre_processor(name, url):
             }, ensure_ascii=False))
     except Exception:
         with NamedLock('download_dispatch'):
-            url_status[url] = 0 if check_timerange(name) else 2
+            url_status[url] = 0 if check_timerange(name, url=url) else 2
             pending_download_urls.discard(url)
         raise
     yield Event(DOWNLOAD, (name, url))
+
+
+def _resolve_streamer_entry(name: str, url: str = None):
+    resolved_name, cfg = resolve_streamer_entry(name, url)
+    return resolved_name, (cfg if cfg is not None else {})
+
+
+def _get_streamer_cfg_by_name_or_url(name: str, url: str = None) -> dict:
+    _, cfg = _resolve_streamer_entry(name, url)
+    return cfg
 
 
 def _run_downloaded_processor(stream_info):
     name = stream_info['name']
     url = stream_info['url']
     # 下载后处理 上传前处理
-    downloaded_processor = config['streamers'].get(name, {}).get('downloaded_processor')
+    downloaded_processor = _get_streamer_cfg_by_name_or_url(name, url).get('downloaded_processor')
     if downloaded_processor:
         default_date = time.localtime()
         file_list = UploadBase.file_list(name)
@@ -208,17 +218,23 @@ def process(name, url):
         with NamedLock('download_dispatch'):
             url_status[url] = 1
             pending_download_urls.discard(url)
-        stream_info = biliup_download(name, url, config['streamers'][name].copy())
+        _, streamer_cfg = resolve_streamer_entry(name, url)
+        if streamer_cfg is None:
+            logger.warning(f"主播配置不存在（可能已被删除），跳过下载: {name} - {url}")
+            return
+        stream_info = biliup_download(name, url, streamer_cfg.copy())
         _run_downloaded_processor(stream_info)
         if stream_info.get('disk_soft_triggered'):
             _mark_pending_soft_upload(stream_info.get('url') or url)
         upload_stream_info = stream_info
-    except Exception as e:
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:
         logger.exception(f"下载错误: {name} - {e}")
     finally:
         # 下载结束
         with NamedLock('download_dispatch'):
-            url_status[url] = 0 if check_timerange(name) else 2
+            url_status[url] = 0 if check_timerange(name, url=url) else 2
             pending_download_urls.discard(url)
     if upload_stream_info is not None:
         yield Event(UPLOAD, (upload_stream_info,))
@@ -581,7 +597,8 @@ def process_upload(stream_info):
                         )
             finally:
                 UploadBase.reset_last_claimed_videos()
-                post_processor = config['streamers'].get(name, {}).get("postprocessor", None)
+                streamer_cfg_for_post = _get_streamer_cfg_by_name_or_url(name, url)
+                post_processor = streamer_cfg_for_post.get("postprocessor", None)
                 if post_processor is not None and (expt is not None or filelist):
                     for processor in post_processor:
                         if isinstance(processor, dict) and processor.get('webhook') is not None:
@@ -590,7 +607,7 @@ def process_upload(stream_info):
                                 res = requests.post(
                                     url = processor.get('webhook'),
                                     json = {
-                                        "stream_info": {**stream_info, **config['streamers'].get(stream_info['name'], {})},
+                                        "stream_info": {**stream_info, **streamer_cfg_for_post},
                                         "caught_error": str(expt) if expt else ""
                                     },
                                     timeout = 15
@@ -616,7 +633,8 @@ def process_upload(stream_info):
 
         if filelist:
             if not webhook_failed:
-                uploaded(name, stream_info.get('live_cover_path'), filelist)
+                resolved_name, _ = _resolve_streamer_entry(name, url)
+                uploaded(resolved_name, stream_info.get('live_cover_path'), filelist)
             else:
                 logger.warning(f"{name} webhook 未返回 success，保留本地文件以便后续处理")
     except Exception:
