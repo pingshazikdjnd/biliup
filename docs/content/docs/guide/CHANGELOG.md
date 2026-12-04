@@ -19,6 +19,12 @@ top = false
 - 🔧已修复的问题
 - ⚠️需要手动操作的更新信息
 
+## 1.2.1
+
+### Patch Changes
+
+- fix: 修复全栈审查发现的 P0/P1/P2 Bug（B站录播、上传模板、Web API 与前端体验） (#29)
+
 ## 1.2.0
 
 ### Minor Changes
