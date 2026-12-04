@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 import psutil
 import requests
 from requests.utils import DEFAULT_ACCEPT_ENCODING, parse_header_links
+import httpx
 from httpx import HTTPStatusError
 
 from biliup.common.tools import NamedLock, get_file_birth_timestamp
@@ -82,6 +83,21 @@ def _parse_duration_to_seconds(duration_str: Optional[str]) -> Optional[int]:
         return None
     total_seconds = hours * 3600 + minutes * 60 + seconds
     return total_seconds if total_seconds > 0 else None
+
+
+def _parse_recheck_duration_seconds(duration_str: Optional[str]) -> Optional[int]:
+    parsed = _parse_duration_to_seconds(duration_str)
+    if parsed is not None:
+        return parsed
+    if isinstance(duration_str, (int, float)) and not isinstance(duration_str, bool):
+        sec = int(duration_str)
+        return sec if sec > 0 else None
+    if isinstance(duration_str, str):
+        stripped = duration_str.strip()
+        if stripped.isascii() and stripped.isdigit():
+            sec = int(stripped)
+            return sec if sec > 0 else None
+    return None
 
 
 def _resolve_mesio_binary(mesio_path: Optional[str]) -> Optional[str]:
@@ -424,6 +440,10 @@ class DownloadBase(ABC):
         self.mesio_path = config.get('mesio_path')
         self._mesio_soft_triggered = False
         self._prefer_ffmpeg_for_segment_recheck = False
+        self._last_effective_segment_sec = None
+        self._retryable_failure = False
+        self._did_download_in_run = False
+        self._skip_penalty_update = False
         # ffmpeg.exe -i  http://vfile1.grtn.cn/2018/1542/0254/3368/154202543368.ssm/154202543368.m3u8
         # -c copy -bsf:a aac_adtstoasc -movflags +faststart output.mp4
         self.raw_stream_url = None
@@ -510,6 +530,7 @@ class DownloadBase(ABC):
         return True
 
     def download(self):
+        self._last_effective_segment_sec = None
         self.update_headers(self.stream_headers)
         # print(f"{self.plugin_msg}: Plugin settings - {self.__dict__}")
         logger.debug(f"{self.plugin_msg}: Plugin settings - {self.__dict__}")
@@ -691,9 +712,37 @@ class DownloadBase(ABC):
 
             input_args += ['-i', input_uri]
 
-            duration = get_duration(self.segment_time, self.time_range)
+            effective_segment_time = self.segment_time
+            if getattr(self, '_prefer_ffmpeg_for_segment_recheck', False):
+                raw_recheck_max = config.get('bili_transcode_recheck_max_segments')
+                if raw_recheck_max in (None, ''):
+                    recheck_max = 3
+                elif isinstance(raw_recheck_max, bool):
+                    recheck_max = 0 if not raw_recheck_max else 3
+                else:
+                    try:
+                        recheck_max = max(0, int(raw_recheck_max))
+                    except (ValueError, TypeError):
+                        recheck_max = 3
+                if getattr(self, '_transcode_recheck_count', 1) <= recheck_max:
+                    raw_recheck_seg = config.get('bili_transcode_recheck_segment_time')
+                    recheck_seg = raw_recheck_seg.strip() if isinstance(raw_recheck_seg, str) else raw_recheck_seg
+                    recheck_seg = recheck_seg or '00:10:00'
+                    recheck_sec = _parse_recheck_duration_seconds(recheck_seg)
+                    seg_sec = _parse_recheck_duration_seconds(self.segment_time)
+                    if recheck_sec is not None and (seg_sec is None or recheck_sec < seg_sec):
+                        effective_segment_time = (
+                            recheck_seg
+                            if isinstance(recheck_seg, str)
+                            else f"{recheck_sec // 3600:02}:{(recheck_sec % 3600) // 60:02}:{recheck_sec % 60:02}"
+                        )
+            if isinstance(effective_segment_time, (int, float)) and not isinstance(effective_segment_time, bool):
+                eff_sec = int(effective_segment_time)
+                effective_segment_time = str(eff_sec) if eff_sec > 0 else None
+            duration = get_duration(effective_segment_time, self.time_range)
+            self._last_effective_segment_sec = _parse_recheck_duration_seconds(duration)
             if duration:
-                output_args += ['-to', duration]
+                output_args += ['-to', str(duration)]
             if self.file_size:
                 output_args += ['-fs', str(self.file_size)]
 
@@ -722,20 +771,14 @@ class DownloadBase(ABC):
                     print(decode_line)
                     logger.debug(decode_line)
 
+            part_path = f'{fmt_file_name}.{self.suffix}.part'
+            final_path = f'{fmt_file_name}.{self.suffix}'
             if proc.returncode == 0:
-                # 文件重命名
-                self.download_file_rename(f'{fmt_file_name}.{self.suffix}.part', f'{fmt_file_name}.{self.suffix}')
-                # 触发分段事件
-                self.__download_segment_callback(f'{fmt_file_name}.{self.suffix}')
+                self._finalize_ffmpeg_segment(part_path, final_path)
                 return True
             else:
-                part_path = f'{fmt_file_name}.{self.suffix}.part'
-                if self.database_row_id and os.path.isfile(part_path) and os.path.getsize(part_path) > 0:
-                    try:
-                        with SessionLocal() as db:
-                            update_file_list(db, self.database_row_id, f'{fmt_file_name}.{self.suffix}')
-                    except Exception:
-                        logger.warning(f'{self.plugin_msg}: 登记中断分段到数据库失败 ({part_path})', exc_info=True)
+                if os.path.isfile(part_path) and os.path.getsize(part_path) > 0:
+                    self._finalize_ffmpeg_segment(part_path, final_path)
                 return False
         finally:
             try:
@@ -811,7 +854,7 @@ class DownloadBase(ABC):
                     cmd.extend(['-H', f'{clean_key}: {clean_val}'])
 
         duration_str = get_duration(self.segment_time, self.time_range)
-        total_sec = _parse_duration_to_seconds(duration_str)
+        total_sec = _parse_recheck_duration_seconds(duration_str)
         if total_sec is not None and total_sec > 0:
             cmd.extend(['-d', f'{total_sec}s'])
 
@@ -1124,6 +1167,16 @@ class DownloadBase(ABC):
 
         return True
 
+    def _finalize_ffmpeg_segment(self, part_path: str, final_path: str):
+        if self.download_file_rename(part_path, final_path):
+            self.__download_segment_callback(final_path)
+        elif self.database_row_id and os.path.isfile(part_path):
+            try:
+                with SessionLocal() as db:
+                    update_file_list(db, self.database_row_id, final_path)
+            except Exception:
+                logger.warning(f'{self.plugin_msg}: 兜底登记分段到数据库失败 ({final_path})', exc_info=True)
+
     def __download_segment_callback(self, file_name: str):
         """
         分段后触发返回含后戳的文件名
@@ -1133,11 +1186,15 @@ class DownloadBase(ABC):
         if self.danmaku:
             self.danmaku.save(danmaku_file_name)
 
-        def x():
-            # 将文件名和直播标题存储到数据库
+        # 将文件名和直播标题存储到数据库
+        try:
             with SessionLocal() as db:
                 update_file_list(db, self.database_row_id, file_name)
-            if self.segment_processor:
+        except Exception:
+            logger.warning(f'{self.plugin_msg}: 登记分段到数据库失败 ({file_name})', exc_info=True)
+
+        if self.segment_processor:
+            def x():
                 try:
                     if not self.segment_processor_parallel and prev_thread:
                         prev_thread.join()
@@ -1149,15 +1206,17 @@ class DownloadBase(ABC):
                 except:
                     logger.warning(f'{self.plugin_msg}: 执行后处理失败', exc_info=True)
 
-        thread = threading.Thread(target=x, daemon=True, name=f"segment_processor_{exclude_ext_file_name}")
-        prev_thread = self.segment_processor_thread[-1] if self.segment_processor_thread else None
-        self.segment_processor_thread.append(thread)
-        thread.start()
+            thread = threading.Thread(target=x, daemon=True, name=f"segment_processor_{exclude_ext_file_name}")
+            prev_thread = self.segment_processor_thread[-1] if self.segment_processor_thread else None
+            self.segment_processor_thread.append(thread)
+            thread.start()
 
     def download_success_callback(self):
         pass
 
     def run(self):
+        self._retryable_failure = False
+        self._did_download_in_run = False
         try:
             if not asyncio.run_coroutine_threadsafe(self.acheck_stream(), loop).result() or not self.should_record():
                 return False
@@ -1166,7 +1225,12 @@ class DownloadBase(ABC):
             self.danmaku_init()
             if self.danmaku:
                 self.danmaku.start()
+            self._last_effective_segment_sec = None
+            self._did_download_in_run = True
             retval = self.download()
+            if not retval and not getattr(self, '_mesio_soft_triggered', False) and self.should_record():
+                self.raw_stream_url = None
+                self._retryable_failure = True
             return retval
         finally:
             if self.danmaku:
@@ -1184,31 +1248,43 @@ class DownloadBase(ABC):
             self.database_row_id = add_stream_info(db, self.fname, self.url, start_time)  # 返回数据库中此行记录的 id
         ret = True
         disk_soft_triggered = False
-        while ret:
+        consecutive_failures = 0
+        raw_retry_max = config.get('in_session_retry_max', 4)
+        try:
+            in_session_retry_max = max(0, int(4 if raw_retry_max in (None, '') else raw_retry_max))
+        except (ValueError, TypeError):
+            in_session_retry_max = 4
+        retry_backoffs = (5, 10, 15, 20)
+        self._retryable_failure = False
+        self._did_download_in_run = False
+        self._skip_penalty_update = False
+
+        while True:
+            self._retryable_failure = False
+            self._did_download_in_run = False
             # 下载结果
             try:
                 ret = self.run()
             except Exception:
                 logger.warning(f"{self.plugin_msg}: 下载失败", exc_info=True)
-                # TODO: 重试等待时间
-                time.sleep(3)
+                ret = False
             finally:
-
                 self.close()
 
-            # 下载模式跳过下播延迟检测
-            if self.is_download:
-                break
-
-            # 最后一次下载完成时间
-            end_time = time.localtime()
-
-            # 每段录制完成后、进入下一轮循环前，检测磁盘软水位
-            if getattr(self, '_mesio_soft_triggered', False):
-                disk_soft_triggered = True
-                break
+            if ret or getattr(self, '_did_download_in_run', False):
+                # 最后一次下载完成时间
+                end_time = time.localtime()
 
             if ret:
+                consecutive_failures = 0
+                self._skip_penalty_update = False
+                # 下载模式跳过下播延迟检测
+                if self.is_download:
+                    break
+                # 每段录制完成后、进入下一轮循环前，检测磁盘软水位
+                if getattr(self, '_mesio_soft_triggered', False):
+                    disk_soft_triggered = True
+                    break
                 low_disk = _get_low_disk_soft_info(self.plugin_msg)
                 if low_disk is not None:
                     free_gb, disk_upload_threshold_gb = low_disk
@@ -1218,6 +1294,30 @@ class DownloadBase(ABC):
                     )
                     disk_soft_triggered = True
                     break
+                continue
+
+            # 下载模式跳过下播延迟检测
+            if self.is_download:
+                break
+            if getattr(self, '_mesio_soft_triggered', False):
+                disk_soft_triggered = True
+                break
+            if not getattr(self, '_retryable_failure', False) or not self.should_record():
+                break
+
+            consecutive_failures += 1
+            if consecutive_failures > in_session_retry_max:
+                logger.warning(
+                    f"{self.plugin_msg}: 会话内连续重连失败已达上限 ({in_session_retry_max} 次)，结束本轮录制"
+                )
+                break
+
+            backoff = retry_backoffs[min(consecutive_failures - 1, len(retry_backoffs) - 1)]
+            self._skip_penalty_update = not getattr(self, '_did_download_in_run', False)
+            logger.warning(
+                f"{self.plugin_msg}: 检测到可恢复异常/瞬时断流，将在 {backoff} 秒后进行会话内第 {consecutive_failures}/{in_session_retry_max} 次重试..."
+            )
+            time.sleep(backoff)
 
         self.download_cover(
             time.strftime(self.gen_download_filename().encode("unicode-escape").decode(), end_time if end_time else time.localtime()
@@ -1295,14 +1395,16 @@ class DownloadBase(ABC):
                 logger.exception(f'{self.plugin_msg}: 封面下载失败')
 
     async def acheck_url_healthy(self, url):
+        probe_timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+
         async def __client_get(url, stream: bool = False):
             request_headers = self.stream_headers.copy()
             self.update_headers(request_headers)
             if stream:
-                async with client.stream("GET", url, timeout=60, follow_redirects=False, headers=request_headers) as response:
+                async with client.stream("GET", url, timeout=probe_timeout, follow_redirects=False, headers=request_headers) as response:
                     pass
             else:
-                response = await client.get(url, headers=request_headers)
+                response = await client.get(url, timeout=probe_timeout, headers=request_headers)
             if response.status_code not in (301, 302, 303, 307, 308):
                 response.raise_for_status()
             return response
@@ -1310,8 +1412,9 @@ class DownloadBase(ABC):
         try:
             if '.m3u8' in url:
                 r = await __client_get(url)
-                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get('Location'):
-                    url = urljoin(url, r.headers['Location'])
+                location = r.headers.get('Location') or r.headers.get('location')
+                if r.status_code in (301, 302, 303, 307, 308) and location:
+                    url = urljoin(url, location)
                     logger.info(f'{self.plugin_msg}: stream url: {url}')
                     r = await __client_get(url)
                 effective_url = str(getattr(r, 'url', None) or url)
@@ -1323,12 +1426,16 @@ class DownloadBase(ABC):
                     r = await __client_get(url)
             else:  # 处理 Flv
                 r = await __client_get(url, stream=True)
-                if r.headers.get('Location'):
-                    url = urljoin(url, r.headers['Location'])
-                    # logger.info(f'{self.plugin_msg}: stream url: {url}')
-                    # url = self.replace_url(url)
-                    logger.info(f'{self.plugin_msg}: stream url: {url}')
-                    r = await __client_get(url, stream=True)
+                for _ in range(5):
+                    location = r.headers.get('Location') or r.headers.get('location')
+                    if r.status_code in (301, 302, 303, 307, 308) and location:
+                        url = urljoin(url, location)
+                        # logger.info(f'{self.plugin_msg}: stream url: {url}')
+                        # url = self.replace_url(url)
+                        logger.info(f'{self.plugin_msg}: stream url: {url}')
+                        r = await __client_get(url, stream=True)
+                    else:
+                        break
             if r.status_code == 200:
                 return url
         except HTTPStatusError as e:
@@ -1377,12 +1484,14 @@ class DownloadBase(ABC):
         pass
 
     @staticmethod
-    def download_file_rename(old_file_name, file_name):
+    def download_file_rename(old_file_name, file_name) -> bool:
         try:
-            os.rename(old_file_name, file_name)
+            _rename_with_retry(old_file_name, file_name)
             logger.info(f'更名 {old_file_name} 为 {file_name}')
-        except:
+            return True
+        except Exception:
             logger.error(f'更名 {old_file_name} 为 {file_name} 失败', exc_info=True)
+            return False
 
     def danmaku_init(self):
         pass
@@ -1510,16 +1619,12 @@ def get_duration(segment_time_str, time_range_str):
     if diff <= 0:
         diff = 1
 
-    segment_sec = None
-    if isinstance(segment_time_str, str) and segment_time_str.strip():
-        try:
-            h, m, s = map(int, segment_time_str.strip().split(':'))
-            segment_sec = h * 3600 + m * 60 + s
-        except Exception:
-            segment_sec = None
+    segment_sec = _parse_recheck_duration_seconds(segment_time_str)
 
     if segment_sec is not None and segment_sec > 0 and diff > segment_sec:
-        return segment_time_str
+        if isinstance(segment_time_str, str):
+            return segment_time_str.strip()
+        return f"{segment_sec // 3600:02}:{(segment_sec % 3600) // 60:02}:{segment_sec % 60:02}"
 
     hours = diff // 3600
     minutes = (diff % 3600) // 60

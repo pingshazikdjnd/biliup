@@ -333,7 +333,8 @@ class TestPR7Plugins(unittest.IsolatedAsyncioTestCase):
         fake_resp = MagicMock()
         fake_resp.json.return_value = room_json
         fake_resp.raise_for_status = MagicMock()
-        with patch.object(bilibili_mod.wbi, 'sign'):
+        with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'):
             with patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=fake_resp)):
                 with patch.object(bili, 'update_wbi', new=AsyncMock()):
                     with patch.object(bili, 'check_login_status', new=AsyncMock(return_value=1)):
@@ -410,6 +411,7 @@ class TestPR7Plugins(unittest.IsolatedAsyncioTestCase):
         stream_80 = {80: {'tx': {'url': {'host': 'https://h', 'base_url': '/80?', 'extra': 'e'}}}}
 
         with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
                 patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=fake_resp)):
             # 1. 开启 bili_transcode_fallback_ffmpeg + mesio + bili_qn=250：
             #    首段仅原画 -> 置位回退 ffmpeg；下段拿到 250 -> 复位切回 mesio

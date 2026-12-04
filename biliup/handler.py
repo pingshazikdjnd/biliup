@@ -202,6 +202,7 @@ def _run_downloaded_processor(stream_info):
 @event_manager.register(DOWNLOAD, block='Asynchronous1')
 def process(name, url):
     url_status = context['PluginInfo'].url_status
+    upload_stream_info = None
     # 下载开始
     try:
         with NamedLock('download_dispatch'):
@@ -211,7 +212,7 @@ def process(name, url):
         _run_downloaded_processor(stream_info)
         if stream_info.get('disk_soft_triggered'):
             _mark_pending_soft_upload(stream_info.get('url') or url)
-        yield Event(UPLOAD, (stream_info,))
+        upload_stream_info = stream_info
     except Exception as e:
         logger.exception(f"下载错误: {name} - {e}")
     finally:
@@ -219,6 +220,8 @@ def process(name, url):
         with NamedLock('download_dispatch'):
             url_status[url] = 0 if check_timerange(name) else 2
             pending_download_urls.discard(url)
+    if upload_stream_info is not None:
+        yield Event(UPLOAD, (upload_stream_info,))
 
 
 @event_manager.register(DOWNLOADED, block='Asynchronous1')

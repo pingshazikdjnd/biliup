@@ -4,6 +4,8 @@ import re
 import asyncio
 from urllib.parse import urlparse
 
+import httpx
+
 from biliup.common.util import client
 from biliup.config import config
 from . import match1, logger, wbi
@@ -45,6 +47,7 @@ class Bililive(DownloadBase):
         self.bili_cdn_fallback = config.get('bili_cdn_fallback', False)
         self.bili_wait_transcode = config.get('bili_wait_transcode', False)
         self.bili_transcode_fallback_ffmpeg = config.get('bili_transcode_fallback_ffmpeg', False)
+        self._transcode_recheck_count = 0
         try:
             self.bili_wait_transcode_timeout = max(0, int(config.get('bili_wait_transcode_timeout', 120)))
         except (ValueError, TypeError):
@@ -83,13 +86,13 @@ class Bililive(DownloadBase):
     @property
     def bili_api_list(self):
         if 'bili_api_list' in self.__dict__ and self.__dict__['bili_api_list'] is not None:
-            return list(self.__dict__['bili_api_list'])
+            return list(dict.fromkeys(self.__dict__['bili_api_list']))
         if self._custom_bili_api_list is not None:
-            return list(self._custom_bili_api_list)
-        return [
+            return list(dict.fromkeys(self._custom_bili_api_list))
+        return list(dict.fromkeys([
             normalize_url(self.bili_liveapi or OFFICIAL_API).rstrip('/'),
             normalize_url(self.bili_fallback_api or OFFICIAL_API).rstrip('/'),
-        ]
+        ]))
 
     @bili_api_list.setter
     def bili_api_list(self, value):
@@ -98,6 +101,7 @@ class Bililive(DownloadBase):
 
     async def acheck_stream(self, is_check=False):
         self._prefer_ffmpeg_for_segment_recheck = False
+        self._retryable_failure = False
         try:
             self.bili_qn = int(25000 if self.bili_qn in (None, '') else self.bili_qn)
         except (ValueError, TypeError):
@@ -110,12 +114,20 @@ class Bililive(DownloadBase):
         if "b23.tv" in self.url:
             try:
                 resp = await client.get(self.url, follow_redirects=False)
+                if resp.status_code in {429, 500, 502, 503, 504}:
+                    logger.warning(f"{self.plugin_msg}: 短链解析返回瞬态状态码 {resp.status_code}，等待重试")
+                    self._retryable_failure = True
+                    return False
                 if resp.status_code not in {301, 302}:
                     raise Exception("不支持的链接")
                 url = str(resp.next_request.url)
                 if "live.bilibili" not in url:
                     raise Exception("不支持的链接")
                 self.url = url
+            except (httpx.TimeoutException, httpx.NetworkError, TimeoutError, ConnectionError) as e:
+                logger.error(f"{self.plugin_msg}: {e}")
+                self._retryable_failure = True
+                return False
             except Exception as e:
                 logger.error(f"{self.plugin_msg}: {e}")
                 return False
@@ -135,8 +147,13 @@ class Bililive(DownloadBase):
                 logger.exception("load_cookies error")
         self.fake_headers['referer'] = self.url
 
-        if int(time.time()) - wbi.last_update >= wbi.UPDATE_INTERVAL:
+        if wbi.key is None or int(time.time()) - wbi.last_update >= wbi.UPDATE_INTERVAL:
             await self.update_wbi()
+
+        if wbi.key is None:
+            logger.warning(f"{self.plugin_msg}: WBI key 未就绪，等待下次重试")
+            self._retryable_failure = True
+            return False
 
         # 获取直播状态与房间标题
         try:
@@ -151,30 +168,41 @@ class Bililive(DownloadBase):
                 headers=self.fake_headers)
             room_info.raise_for_status()
             room_info = room_info.json()
+        except httpx.HTTPStatusError as e:
+            logger.error(f"{self.plugin_msg}: {e}", exc_info=True)
+            if e.response is not None and e.response.status_code in {429, 500, 502, 503, 504}:
+                self._retryable_failure = True
+            return False
+        except (httpx.TimeoutException, httpx.NetworkError, TimeoutError, ConnectionError) as e:
+            logger.error(f"{self.plugin_msg}: {e}", exc_info=True)
+            self._retryable_failure = True
+            return False
         except Exception as e:
             logger.error(f"{self.plugin_msg}: {e}", exc_info=True)
             return False
-        if room_info['code'] != 0:
+        if not isinstance(room_info, dict) or room_info.get('code') != 0:
             logger.error(f"{self.plugin_msg}: {room_info}")
             return False
-        else:
-            room_info = room_info['data']
-        if room_info['room_info']['live_status'] != 1:
+        data = room_info.get('data')
+        room_data = data.get('room_info') if isinstance(data, dict) else None
+        if not isinstance(room_data, dict) or room_data.get('live_status') is None:
+            logger.error(f"{self.plugin_msg}: getInfoByRoom 返回异常数据结构: {room_info}")
+            self._retryable_failure = True
+            return False
+        if room_data.get('live_status') != 1:
             logger.debug(f"{self.plugin_msg}: 未开播")
+            self._retryable_failure = False
             self.raw_stream_url = None
             return False
 
-        self.live_cover_url = room_info['room_info']['cover']
-        self.room_title = room_info['room_info']['title']
-        self.__real_room_id = room_info['room_info']['room_id']
-        self.__anchor_mid = room_info['room_info']['uid']
-        live_start_time = room_info['room_info']['live_start_time']
-        special_type = room_info['room_info']['special_type'] # 0: 公开直播, 1: 付费直播, 199: 纯净页面
-        if live_start_time > self.live_start_time:
-            self.live_start_time = live_start_time
-            is_new_live = True
-        else:
-            is_new_live = False
+        self.live_cover_url = room_data.get('cover')
+        self.room_title = room_data.get('title')
+        self.__real_room_id = room_data.get('room_id')
+        self.__anchor_mid = room_data.get('uid')
+        raw_live_start_time = room_data.get('live_start_time')
+        live_start_time = 0 if raw_live_start_time is None else raw_live_start_time
+        special_type = room_data.get('special_type', 0)  # 0: 公开直播, 1: 付费直播, 199: 纯净页面
+        is_new_live = live_start_time > self.live_start_time
 
         if is_check:
             return True
@@ -189,6 +217,10 @@ class Bililive(DownloadBase):
             url = await self.acheck_url_healthy(self.raw_stream_url)
             if url is not None:
                 logger.debug(f"{self.plugin_msg}: 复用 {url}")
+                self.raw_stream_url = url
+                _BILIUP_PENALTY_STATE.setdefault(str(self.__real_room_id), {'level': 0, 'last_time': 0})['last_time'] = time.time()
+                self.live_start_time = live_start_time
+                self._transcode_recheck_count = 0
                 return True
             else:
                 self.raw_stream_url = None
@@ -196,33 +228,37 @@ class Bililive(DownloadBase):
         # ================= 新增：状态机分级惩罚与600秒自愈窗口判定 =================
         room_id_str = str(self.__real_room_id)
         state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
-        current_time = time.time()
-        last_time = state['last_time']
+        if not getattr(self, '_skip_penalty_update', False):
+            current_time = time.time()
+            last_time = state['last_time']
 
-        if last_time > 0:
-            heal_window = 600
-            if isinstance(self.segment_time, str) and ':' in self.segment_time:
-                try:
-                    h, m, s = map(int, self.segment_time.strip().split(':'))
-                    seg_sec = h * 3600 + m * 60 + s
-                    if 0 < seg_sec < heal_window:
-                        heal_window = max(60, seg_sec - 30)
-                except (ValueError, TypeError):
-                    pass
-            if (current_time - last_time) >= heal_window:
-                if state['level'] != 0:
-                    logger.info(f"{self.plugin_msg}: 录制已稳定超过自愈窗口({heal_window}s)，网络自愈，惩罚等级重置为 Level 0 (正常模式)")
-                state['level'] = 0
-            else:
-                if state['level'] == 0:
-                    state['level'] = 1
-                    logger.warning(f"{self.plugin_msg}: 距离上次拉流不足{heal_window}秒即断开！升级至 Level 1 惩罚期，优先使用回退 API。")
-                elif state['level'] == 1:
-                    state['level'] = 2
-                    logger.warning(f"{self.plugin_msg}: 连回退 API 也出现快速断流！升级至 Level 2 探测期，强制换回官方 API 以打破死锁。")
-                elif state['level'] == 2:
+            if last_time > 0:
+                heal_window = 600
+                if isinstance(self.segment_time, str) and ':' in self.segment_time:
+                    try:
+                        h, m, s = map(int, self.segment_time.strip().split(':'))
+                        seg_sec = h * 3600 + m * 60 + s
+                        if 0 < seg_sec < heal_window:
+                            heal_window = max(60, seg_sec - 30)
+                    except (ValueError, TypeError):
+                        pass
+                last_eff = getattr(self, '_last_effective_segment_sec', None)
+                if isinstance(last_eff, int) and not isinstance(last_eff, bool) and 0 < last_eff < heal_window:
+                    heal_window = max(60, last_eff - 30)
+                if (current_time - last_time) >= heal_window:
+                    if state['level'] != 0:
+                        logger.info(f"{self.plugin_msg}: 录制已稳定超过自愈窗口({heal_window}s)，网络自愈，惩罚等级重置为 Level 0 (正常模式)")
                     state['level'] = 0
-                    logger.warning(f"{self.plugin_msg}: 探测期依然快速断流，重置惩罚等级回 Level 0 重新循环。")
+                else:
+                    if state['level'] == 0:
+                        state['level'] = 1
+                        logger.warning(f"{self.plugin_msg}: 距离上次拉流不足{heal_window}秒即断开！升级至 Level 1 惩罚期，优先使用回退 API。")
+                    elif state['level'] == 1:
+                        state['level'] = 2
+                        logger.warning(f"{self.plugin_msg}: 连回退 API 也出现快速断流！升级至 Level 2 探测期，强制换回官方 API 以打破死锁。")
+                    elif state['level'] == 2:
+                        state['level'] = 0
+                        logger.warning(f"{self.plugin_msg}: 探测期依然快速断流，重置惩罚等级回 Level 0 重新循环。")
         # =========================================================================
 
         # --- 等待转码流逻辑 (替换原第 154 行) ---
@@ -273,68 +309,87 @@ class Bililive(DownloadBase):
                     hls_timeout = 60
                 if int(time.time()) - live_start_time <= hls_timeout:
                     logger.warning(f"{self.plugin_msg}: 暂未提供 hls_fmp4 流，等待下一次检测")
+                    self._retryable_failure = True
                     return False
                 else:
                     # 回退首个可用格式
                     stream_urls = await self.aget_stream(self.bili_qn, 'stream', special_type)
                     if not stream_urls:
                         logger.error(f"{self.plugin_msg}: hls_fmp4 回退获取 stream 流失败")
+                        self._retryable_failure = True
                         return False
             else:
                 logger.error(f"{self.plugin_msg}: 获取{self.bili_protocol}流失败")
+                self._retryable_failure = True
                 return False
 
         selected_qn = self._select_target_qn(stream_urls)
+        target_quality_stream = stream_urls[selected_qn]
+
+        ordered_candidates = []
+        seen_cdns = set()
+        if self.bili_cdn is not None:
+            for cdn in self.bili_cdn:
+                if cdn in seen_cdns:
+                    continue
+                stream_info = target_quality_stream.get(cdn)
+                if stream_info is not None:
+                    seen_cdns.add(cdn)
+                    ordered_candidates.append((cdn, stream_info))
+        for cdn, stream_info in target_quality_stream.items():
+            if cdn not in seen_cdns:
+                seen_cdns.add(cdn)
+                ordered_candidates.append((cdn, stream_info))
+
+        if not ordered_candidates:
+            logger.error(f"{self.plugin_msg}: 获取{self.bili_protocol}流候选节点为空")
+            self.raw_stream_url = None
+            self._retryable_failure = True
+            return False
+
+        # 回退
+        if self.bili_cdn_fallback:
+            for idx, (cdn, stream_info) in enumerate(ordered_candidates):
+                stream_url = stream_info['url']
+                candidate_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
+                try:
+                    healthy_url = await self.acheck_url_healthy(candidate_url)
+                    if healthy_url is not None:
+                        self.raw_stream_url = healthy_url
+                        if idx > 0:
+                            logger.info(f"{self.plugin_msg}: cdn_fallback 回退到 {cdn} - {candidate_url}")
+                        else:
+                            logger.debug(f"{self.plugin_msg}: 使用 {cdn} 流")
+                        break
+                except Exception as e:
+                    logger.error(f"{self.plugin_msg}: cdn_fallback {e} - {candidate_url}")
+                    continue
+            else:
+                logger.error(f"{self.plugin_msg}: 所有 cdn 均不可用")
+                self.raw_stream_url = None
+                self._retryable_failure = True
+                return False
+        else:
+            current_cdn, stream_info = ordered_candidates[0]
+            stream_url = stream_info['url']
+            logger.debug(f"{self.plugin_msg}: 使用 {current_cdn} 流")
+            self.raw_stream_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
+
         if (bool(self.bili_transcode_fallback_ffmpeg)
                 and self.downloader in ('mesio', 'stream-gears')
                 and self._is_quality_degraded(stream_urls)):
             self._prefer_ffmpeg_for_segment_recheck = True
+            self._transcode_recheck_count += 1
             logger.warning(
                 f"{self.plugin_msg}: 未获取到目标转码画质 {self.bili_qn}（当前实际画质 {selected_qn}），"
                 f"本段将优先回退 ffmpeg 录制，待分段结束后重新检测画质并切回 {self.downloader}。"
             )
-
-        target_quality_stream = stream_urls[selected_qn]
-        stream_url = {}
-        if self.bili_cdn is not None:
-            for cdn in self.bili_cdn:
-                stream_info = target_quality_stream.get(cdn)
-                if stream_info is not None:
-                    current_cdn = cdn
-                    stream_url = stream_info['url']
-                    break
-        if not stream_url:
-            current_cdn, stream_info = next(iter(target_quality_stream.items()))
-            stream_url = stream_info['url']
-            logger.debug(f"{self.plugin_msg}: 使用 {current_cdn} 流")
-
-        self.raw_stream_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
-
-        # 回退
-        if self.bili_cdn_fallback:
-            __url = await self.acheck_url_healthy(self.raw_stream_url)
-            if __url is None:
-                for cdn, stream_info in target_quality_stream.items():
-                    stream_url = stream_info['url']
-                    __fallback_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
-                    try:
-                        __url = await self.acheck_url_healthy(__fallback_url)
-                        if __url is not None:
-                            self.raw_stream_url = __url
-                            logger.info(f"{self.plugin_msg}: cdn_fallback 回退到 {cdn} - {__fallback_url}")
-                            break
-                    except Exception as e:
-                        logger.error(f"{self.plugin_msg}: cdn_fallback {e} - {__fallback_url}")
-                        continue
-                else:
-                    logger.error(f"{self.plugin_msg}: 所有 cdn 均不可用")
-                    self.raw_stream_url = None
-                    return False
-            else:
-                self.raw_stream_url = __url
+        else:
+            self._transcode_recheck_count = 0
 
         # ================= 新增：成功拉流全局打卡更新时间戳 =================
         _BILIUP_PENALTY_STATE[str(self.__real_room_id)]['last_time'] = time.time()
+        self.live_start_time = live_start_time
         # ====================================================================
 
         return True
@@ -436,41 +491,79 @@ class Bililive(DownloadBase):
             logger.info(f"{self.plugin_msg}: 处于 Level 2 探测期，强行激活官方 API 重新探测")
         # =============================================================================
 
+        if protocol == 'hls_fmp4':
+            target_protocol, target_format = 'http_hls', 'fmp4'
+        elif protocol == 'hls_ts':
+            target_protocol, target_format = 'http_hls', 'ts'
+        else:
+            target_protocol, target_format = 'http_stream', 'flv'
+
         for api in api_list:  # 修改：遍历重排后的 api_list
             play_info = await self.get_play_info(api, qn)
             if not play_info or check_areablock(play_info):
                 # logger.error(f"{self.plugin_msg}: {api} 返回内容错误: {play_info}")
                 continue
             streams = (play_info.get('playurl_info') or {}).get('playurl', {}).get('stream') or []
-            if protocol == 'hls_fmp4':
-                if self.bili_anonymous_origin:
-                    if special_type in play_info.get('all_special_types', []) and not self.__login_mid:
-                        logger.warning(f"{self.plugin_msg}: 特殊直播{special_type}")
-                    else:
-                        stream_urls = await self.get_master_m3u8(api)
-                        if stream_urls:
-                            break
-                if not streams:
+            if protocol == 'hls_fmp4' and self.bili_anonymous_origin:
+                if special_type in play_info.get('all_special_types', []) and not self.__login_mid:
+                    logger.warning(f"{self.plugin_msg}: 特殊直播{special_type}")
+                else:
+                    stream_urls = await self.get_master_m3u8(api)
+                    if stream_urls:
+                        break
+            if not streams:
+                continue
+            for stream in streams:
+                if stream.get('protocol_name') != target_protocol:
                     continue
-                # 处理 API 信息
-                stream = streams[1] if len(streams) > 1 else streams[0]
                 for fmt in stream.get('format') or []:
-                    if fmt.get('format_name') == 'fmp4':
-                        codecs = fmt.get('codec') or []
-                        if not codecs:
+                    if fmt.get('format_name') != target_format:
+                        continue
+                    merged_streams = {}
+                    for codec_item in fmt.get('codec') or []:
+                        if not isinstance(codec_item, dict):
                             continue
-                        stream_urls = self.parse_stream_url(codecs[0])
-                        # fmp4 可能没有原画
-                        if qn in {10000, 25000} and qn not in stream_urls.keys():
-                            stream_urls = {}
-            else:
-                if not streams:
-                    continue
-                formats = streams[0].get('format') or []
-                codecs = formats[0].get('codec') or [] if formats else []
-                if not codecs:
-                    continue
-                stream_urls = self.parse_stream_url(codecs[0])
+                        parsed = self.parse_stream_url(codec_item)
+                        if not parsed:
+                            continue
+                        for parsed_qn, cdn_map in parsed.items():
+                            target_cdns = merged_streams.setdefault(parsed_qn, {})
+                            existing_unnamed_urls = {
+                                (
+                                    item['url']['host'],
+                                    item['url']['base_url'],
+                                    item['url']['extra'],
+                                )
+                                for key, item in target_cdns.items()
+                                if key.startswith('cdn_')
+                            }
+                            for cdn_name, cdn_info in cdn_map.items():
+                                extra = cdn_info.get('url', {}).get('extra', '')
+                                if match1(extra, r'cdn=([^&]+)'):
+                                    target_cdns.setdefault(cdn_name, cdn_info)
+                                else:
+                                    endpoint = (
+                                        cdn_info['url']['host'],
+                                        cdn_info['url']['base_url'],
+                                        extra,
+                                    )
+                                    if endpoint in existing_unnamed_urls:
+                                        continue
+                                    dedup_key = cdn_name
+                                    suffix_idx = 0
+                                    while dedup_key in target_cdns:
+                                        suffix_idx += 1
+                                        dedup_key = f'cdn_{suffix_idx}'
+                                    target_cdns[dedup_key] = cdn_info
+                                    existing_unnamed_urls.add(endpoint)
+                    # fmp4 可能没有原画
+                    if protocol == 'hls_fmp4' and qn in {10000, 25000} and qn not in merged_streams:
+                        continue
+                    if merged_streams:
+                        stream_urls = merged_streams
+                        break
+                if stream_urls:
+                    break
             if stream_urls:
                 break
         # 空字典照常返回，重试交给上层方法处理
@@ -551,14 +644,21 @@ class Bililive(DownloadBase):
             }
         elif isinstance(args[0], dict):
             streams = {}
-            current_qn = args[0]['current_qn']
-            base_url = args[0]['base_url']
+            current_qn = args[0].get('current_qn')
+            base_url = args[0].get('base_url')
+            if current_qn is None or not base_url:
+                return streams
             cdn_map = {}
             for idx, info in enumerate(args[0].get('url_info') or []):
-                extra = info.get('extra', '')
+                if not isinstance(info, dict):
+                    continue
+                host = info.get('host')
+                if not host:
+                    continue
+                extra = info.get('extra') or ''
                 cdn_name = match1(extra, r'cdn=([^&]+)') or f'cdn_{idx}'
                 stream_url = {
-                    'host': info['host'],
+                    'host': host,
                     'base_url': base_url,
                     'extra': extra
                 }
@@ -619,7 +719,8 @@ def check_areablock(data):
     '''
     :return: True if area block
     '''
-    if not data['playurl_info']['playurl']:
+    playurl_info = data.get('playurl_info') if isinstance(data, dict) else None
+    if not isinstance(playurl_info, dict) or not playurl_info.get('playurl'):
         logger.error('Sorry, bilibili is currently not available in your country according to copyright restrictions.')
         logger.error('非常抱歉，根据版权方要求，您所在的地区无法观看本直播')
         return True
