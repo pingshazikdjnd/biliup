@@ -854,7 +854,7 @@ class DownloadBase(ABC):
                     cmd.extend(['-H', f'{clean_key}: {clean_val}'])
 
         duration_str = get_duration(self.segment_time, self.time_range)
-        total_sec = _parse_duration_to_seconds(duration_str)
+        total_sec = _parse_recheck_duration_seconds(duration_str)
         if total_sec is not None and total_sec > 0:
             cmd.extend(['-d', f'{total_sec}s'])
 

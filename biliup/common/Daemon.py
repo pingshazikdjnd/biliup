@@ -25,12 +25,29 @@ def _is_biliup_cmdline(proc_name: str, cmdline) -> bool:
     if 'python' in executable or 'pypy' in executable:
         for idx in range(1, len(tokens)):
             token = tokens[idx]
-            if token == '-m' and idx + 1 < len(tokens):
-                return tokens[idx + 1] in {'biliup', 'biliup.__main__'}
-            if token.startswith('-m') and len(token) > 2:
-                return token[2:] in {'biliup', 'biliup.__main__'}
+            if token == '--':
+                if idx + 1 >= len(tokens):
+                    return False
+                target = tokens[idx + 1]
+                script_base = os.path.basename(target)
+                norm_token = target.replace('\\', '/')
+                return (
+                    script_base in {'biliup', 'biliup.exe'}
+                    or norm_token.endswith('/biliup/__main__.py')
+                    or norm_token == 'biliup/__main__.py'
+                )
+            if token in {'-', '-c', '--command'}:
+                return False
+            if token.startswith('-') and not token.startswith('--') and not token.startswith(('-w', '-x')):
+                if 'c' in token[1:]:
+                    return False
+                if token == '-m' and idx + 1 < len(tokens):
+                    return tokens[idx + 1] in {'biliup', 'biliup.__main__'}
+                if token.startswith('-m') and len(token) > 2:
+                    return token[2:] in {'biliup', 'biliup.__main__'}
+                continue
             if not token.startswith('-'):
-                if idx > 1 and tokens[idx - 1] in {'-w', '-x'}:
+                if idx > 1 and tokens[idx - 1] in {'-w', '-x', '--check-hash-based-pycs'}:
                     continue
                 script_base = os.path.basename(token)
                 norm_token = token.replace('\\', '/')

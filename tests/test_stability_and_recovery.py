@@ -1319,7 +1319,13 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
         worker_proc.name.return_value = 'python3'
         worker_proc.cmdline.return_value = ['/usr/bin/python3', 'worker.py', '--label', 'biliup-backup']
 
-        for fake_proc in (tail_proc, worker_proc):
+        inline_c_proc = MagicMock()
+        inline_c_proc.is_running.return_value = True
+        inline_c_proc.status.return_value = psutil.STATUS_RUNNING
+        inline_c_proc.name.return_value = 'python3'
+        inline_c_proc.cmdline.return_value = ['python3', '-c', 'import time; time.sleep(300) # /tmp/biliup/__main__.py']
+
+        for fake_proc in (tail_proc, worker_proc, inline_c_proc):
             with patch.object(daemon_mod.psutil, 'pid_exists', return_value=True), \
                     patch.object(daemon_mod.psutil, 'Process', return_value=fake_proc):
                 self.assertFalse(daemon_mod._is_live_biliup_pid(22222))
@@ -1560,12 +1566,34 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded_plain_to[-1], '00:05:00')
         self.assertEqual(bili_num._last_effective_segment_sec, 300)
 
-        # 字符串纯秒数 '120' 搭配宽裕 time_range 时保持 '120' 不被拉长到 time_range 剩余秒数
+        # 字符串纯秒数 '120' 搭配宽裕 time_range 时保持 '120' 不被拉长到 time_range 剩余秒数，且 mesio_download 正确传递 -d 120s
         tr_wide = json.dumps([
             (now_utc - timedelta(minutes=10)).isoformat(),
             (now_utc + timedelta(minutes=30)).isoformat(),
         ])
         self.assertEqual(download_mod.get_duration('120', tr_wide), '120')
+
+        mesio_cmds = []
+
+        def _fake_mesio_popen(cmd, **kwargs):
+            mesio_cmds.append(list(cmd))
+            proc = MagicMock()
+            proc.pid = 77777
+            proc.stdout.readline.return_value = b''
+            proc.poll.return_value = 0
+            proc.returncode = 0
+            proc.wait.return_value = 0
+            return proc
+
+        mesio_plain = bilibili_mod.Bililive('mesio_plain_sec', 'https://live.bilibili.com/90035')
+        mesio_plain.raw_stream_url = 'https://tx.cdn/live.flv'
+        mesio_plain.segment_time = '120'
+        mesio_plain.time_range = tr_wide
+        with patch('biliup.engine.download.subprocess.Popen', side_effect=_fake_mesio_popen):
+            mesio_plain.mesio_download('/usr/bin/mesio')
+        self.assertEqual(len(mesio_cmds), 1)
+        self.assertIn('-d', mesio_cmds[0])
+        self.assertEqual(mesio_cmds[0][mesio_cmds[0].index('-d') + 1], '120s')
 
 
 if __name__ == '__main__':
