@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  review_status: false
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_usernames:
+      - "rick-release-bot[bot]"
+      - "dependabot[bot]"
+      - "renovate[bot]"
+    ignore_title_keywords:
+      - "chore(release):"

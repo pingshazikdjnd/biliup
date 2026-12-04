@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=https://cubic.dev/schema/cubic-repository-config.schema.json
+version: 1
+reviews:
+  ignore:
+    head_branches:
+      - "changeset-release/*"
+    pr_titles:
+      - "chore(release):*"
+pr_descriptions:
+  skip_if_author_description: true
