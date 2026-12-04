@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import errno
+import json
 import os
 import subprocess
 import sys
@@ -1538,6 +1539,33 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(bili_tr.ffmpeg_download())
         self.assertEqual(recorded_plain_to[-1], '00:02:00')
         self.assertEqual(bili_tr._last_effective_segment_sec, 120)
+
+        # 数值型 recheck 配置 (int 300) 转成 str 传给 Popen，且纯秒数搭配 time_range 时仍受缩短上限约束
+        config['bili_transcode_recheck_segment_time'] = 300
+        bili_num = bilibili_mod.Bililive('bili_num_sec', 'https://live.bilibili.com/90034')
+        bili_num.raw_stream_url = 'https://tx.cdn/live.flv'
+        bili_num._prefer_ffmpeg_for_segment_recheck = True
+        bili_num._transcode_recheck_count = 1
+        bili_num.segment_time = '01:00:00'
+        now_utc = download_mod.datetime.now(download_mod.timezone.utc)
+        from datetime import timedelta
+        bili_num.time_range = json.dumps([
+            (now_utc - timedelta(minutes=10)).isoformat(),
+            (now_utc + timedelta(minutes=30)).isoformat(),
+        ])
+        with patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=_fake_plain_popen):
+            self.assertTrue(bili_num.ffmpeg_download())
+        self.assertIsInstance(recorded_plain_to[-1], str)
+        self.assertEqual(recorded_plain_to[-1], '00:05:00')
+        self.assertEqual(bili_num._last_effective_segment_sec, 300)
+
+        # 字符串纯秒数 '120' 搭配宽裕 time_range 时保持 '120' 不被拉长到 time_range 剩余秒数
+        tr_wide = json.dumps([
+            (now_utc - timedelta(minutes=10)).isoformat(),
+            (now_utc + timedelta(minutes=30)).isoformat(),
+        ])
+        self.assertEqual(download_mod.get_duration('120', tr_wide), '120')
 
 
 if __name__ == '__main__':

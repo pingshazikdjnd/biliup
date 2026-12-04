@@ -731,11 +731,18 @@ class DownloadBase(ABC):
                     recheck_sec = _parse_recheck_duration_seconds(recheck_seg)
                     seg_sec = _parse_recheck_duration_seconds(self.segment_time)
                     if recheck_sec is not None and (seg_sec is None or recheck_sec < seg_sec):
-                        effective_segment_time = recheck_seg
+                        effective_segment_time = (
+                            recheck_seg
+                            if isinstance(recheck_seg, str)
+                            else f"{recheck_sec // 3600:02}:{(recheck_sec % 3600) // 60:02}:{recheck_sec % 60:02}"
+                        )
+            if isinstance(effective_segment_time, (int, float)) and not isinstance(effective_segment_time, bool):
+                eff_sec = int(effective_segment_time)
+                effective_segment_time = str(eff_sec) if eff_sec > 0 else None
             duration = get_duration(effective_segment_time, self.time_range)
             self._last_effective_segment_sec = _parse_recheck_duration_seconds(duration)
             if duration:
-                output_args += ['-to', duration]
+                output_args += ['-to', str(duration)]
             if self.file_size:
                 output_args += ['-fs', str(self.file_size)]
 
@@ -1612,16 +1619,12 @@ def get_duration(segment_time_str, time_range_str):
     if diff <= 0:
         diff = 1
 
-    segment_sec = None
-    if isinstance(segment_time_str, str) and segment_time_str.strip():
-        try:
-            h, m, s = map(int, segment_time_str.strip().split(':'))
-            segment_sec = h * 3600 + m * 60 + s
-        except Exception:
-            segment_sec = None
+    segment_sec = _parse_recheck_duration_seconds(segment_time_str)
 
     if segment_sec is not None and segment_sec > 0 and diff > segment_sec:
-        return segment_time_str
+        if isinstance(segment_time_str, str):
+            return segment_time_str.strip()
+        return f"{segment_sec // 3600:02}:{(segment_sec % 3600) // 60:02}:{segment_sec % 60:02}"
 
     hours = diff // 3600
     minutes = (diff % 3600) // 60
