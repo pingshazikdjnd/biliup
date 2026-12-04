@@ -357,6 +357,9 @@ const Global: React.FC = () => {
           <Form.Select.Option value="app">安卓APP（app）</Form.Select.Option>
           <Form.Select.Option value="b-cut-android">BCut安卓APP（b-cut-android）</Form.Select.Option>
           <Form.Select.Option value="web">网页（web，bili_web / 边录边传生效）</Form.Select.Option>
+          {isSyncDownloader && (
+            <Form.Select.Option value="client">客户端（client，仅边录边传）</Form.Select.Option>
+          )}
         </Form.Select>
         <Form.Select
           field="lines"
