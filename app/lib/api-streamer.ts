@@ -1,8 +1,9 @@
-// Fetcher implementation.
-// The extra argument will be passed via the `arg` property of the 2nd parameter.
-// In the example below, `arg` will be `'my_token'`
-function handleUnauthorized(res: Response) {
+function handleUnauthorized(res: Response, usedAuth: string | null) {
   if (res.status === 401 && typeof window !== 'undefined') {
+    const currentAuth = localStorage.getItem('auth');
+    if (currentAuth !== usedAuth) {
+      return;
+    }
     localStorage.removeItem('auth');
     if (window.location.pathname !== '/login') {
       window.location.href = '/login';
@@ -10,6 +11,9 @@ function handleUnauthorized(res: Response) {
   }
 }
 
+// Fetcher implementation.
+// The extra argument will be passed via the `arg` property of the 2nd parameter.
+// In the example below, `arg` will be `'my_token'`
 export async function sendRequest<T>(url: string, { arg }: {arg: T}) {
   // 获取认证信息
   const auth = typeof window !== 'undefined' ? localStorage.getItem('auth') : null;
@@ -29,7 +33,7 @@ export async function sendRequest<T>(url: string, { arg }: {arg: T}) {
       body: JSON.stringify(arg)
   });
   if(!(res.status >=200 && res.status < 300)) {
-    handleUnauthorized(res);
+    handleUnauthorized(res, auth);
     throw new Error(await res.text());
   }
   const data =  await res.json();
@@ -67,7 +71,7 @@ export const fetcher = async (...args: any[]) => {
       headers: headersObj
     });
     if (!res.ok) {
-      handleUnauthorized(res);
+      handleUnauthorized(res, auth);
       throw new Error(await res.text());
     }
     return res.json();
@@ -79,7 +83,7 @@ export const fetcher = async (...args: any[]) => {
     headers
   });
   if (!res.ok) {
-    handleUnauthorized(res);
+    handleUnauthorized(res, auth);
     throw new Error(await res.text());
   }
   return res.json();
@@ -113,7 +117,7 @@ export const proxy = async (input: RequestInfo | URL, init?: RequestInit | undef
       headers: headersObj
     });
     if (!res.ok) {
-      handleUnauthorized(res);
+      handleUnauthorized(res, auth);
       throw new Error(await res.text());
     }
     return res;
@@ -125,7 +129,7 @@ export const proxy = async (input: RequestInfo | URL, init?: RequestInit | undef
     headers
   });
   if (!res.ok) {
-    handleUnauthorized(res);
+    handleUnauthorized(res, auth);
     throw new Error(await res.text());
   }
   return res;
@@ -147,7 +151,7 @@ export async function requestDelete<T>(url: string, { arg }: {arg: T}) {
     headers
   });
   if (!res.ok) {
-    handleUnauthorized(res);
+    handleUnauthorized(res, auth);
     throw new Error(await res.text());
   }
   return res;
@@ -172,7 +176,7 @@ export async function put<T>(url: string, { arg }: {arg: T}) {
     body: JSON.stringify(arg)
   });
   if (!res.ok) {
-    handleUnauthorized(res);
+    handleUnauthorized(res, auth);
     throw new Error(await res.text());
   }
   return res;

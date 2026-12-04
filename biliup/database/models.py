@@ -36,11 +36,15 @@ def _configure_sqlite_pragmas(dbapi_connection, _connection_record):
     cursor = None
     try:
         cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute("PRAGMA busy_timeout=30000")
-    except Exception:
-        pass
+        for pragma in (
+            "PRAGMA busy_timeout=30000",
+            "PRAGMA journal_mode=WAL",
+            "PRAGMA synchronous=NORMAL",
+        ):
+            try:
+                cursor.execute(pragma)
+            except Exception as exc:
+                logger.debug(f"SQLite PRAGMA 执行跳过 ({pragma}): {exc}")
     finally:
         if cursor is not None:
             try:

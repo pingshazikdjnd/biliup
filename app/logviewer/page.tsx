@@ -36,7 +36,10 @@ const LogContent = ({ logs, isLoading }: LogContentProps) => {
       autoScrollRef.current = true
       return
     }
-    if (logs.length === 0) return
+    if (logs.length === 0) {
+      autoScrollRef.current = true
+      return
+    }
     const container = logContainerRef.current
     if (!container) return
     if (autoScrollRef.current) {
@@ -132,6 +135,7 @@ function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoadin
     // 获取认证信息
     const auth = typeof window !== 'undefined' ? localStorage.getItem('auth') : null;
     // 由于WebSocket API不支持自定义头部，我们将认证信息作为URL参数传递
+    // 注意：这不是最佳安全实践，但在当前架构下是可行的解决方案（默认 access log 可能记录查询参数）
     const wsUrl = auth 
       ? `${server}/ws/logs?file=${activeTab}.log&authorization=Basic%20${encodeURIComponent(auth)}`
       : `${server}/ws/logs?file=${activeTab}.log`;

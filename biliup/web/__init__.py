@@ -552,6 +552,8 @@ async def streamers(request):
 async def add_lives(request):
     from biliup.app import context
     json_data = await request.json()
+    if not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
+        return web.HTTPBadRequest(text="备注不能为空")
     similar_remark = check_similar_remark(json_data)
     if similar_remark:
         return web.HTTPBadRequest(text=f"{json_data['remark']} 与现存备注 {similar_remark} 存在部分重复，禁止添加")
@@ -587,6 +589,8 @@ async def lives(request):
         old = db.get(LiveStreamers, json_data['id'])
         if old is None:
             return web.HTTPNotFound(text="Streamer not found")
+        if not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
+            return web.HTTPBadRequest(text="备注不能为空")
         old_url = old.url
         # 如果备注修改，才需要检查是否与现存备注存在部分重复（排除当前记录自身）
         if json_data['remark'] != old.remark:
@@ -821,7 +825,7 @@ async def m_upload(request):
     if not upload_params.get('uploader'):
         upload_params['uploader'] = 'biliup-rs'
     upload_params['name'] = upload_params.get('template_name') or upload_params.get('name') or 'manual_upload'
-    threading.Thread(target=biliup_uploader, args=(files, upload_params), daemon=True).start()
+    threading.Thread(target=biliup_uploader, args=(files, upload_params)).start()
     return web.json_response({'status': 'ok'})
 
 
@@ -1083,6 +1087,13 @@ def _read_last_n_complete_lines(file_path, n=50):
             newline_count += chunk.count(b'\n')
 
         data = b''.join(reversed(chunks))
+        if read_pos > 0:
+            # 触及倒序扫描上限时，丢弃首个换行符前可能不完整的截断残片
+            first_nl = data.find(b'\n')
+            if first_nl != -1:
+                data = data[first_nl + 1:]
+            else:
+                return [f"[日志行超过扫描上限已截断] {data.decode('utf-8', errors='replace')}"], consumed_offset, observed_size, file_id
         lines = data.splitlines()
         return [line.decode('utf-8', errors='replace') for line in lines[-n:]], consumed_offset, observed_size, file_id
 

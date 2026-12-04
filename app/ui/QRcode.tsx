@@ -1,21 +1,28 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { fetcher, sendRequest, proxy } from '@/app/lib/api-streamer'
+import { fetcher, proxy } from '@/app/lib/api-streamer'
 import { QRCodeSVG } from 'qrcode.react'
-import { Notification, Spin, Typography } from '@douyinfe/semi-ui'
+import { Button, Notification, Spin, Typography } from '@douyinfe/semi-ui'
 
 type QrcodeProps = {
-  onSuccess: (e: string) => void
+  onSuccess: (e: string) => void | Promise<unknown>
 }
 
 const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
   const [url, setUrl] = useState('')
+  const [retrySeq, setRetrySeq] = useState(0)
+  const [canRetry, setCanRetry] = useState(false)
   const onSuccessRef = useRef(onSuccess)
-  onSuccessRef.current = onSuccess
+
+  useEffect(() => {
+    onSuccessRef.current = onSuccess
+  }, [onSuccess])
 
   useEffect(() => {
     // Create an instance.
     const controller = new AbortController()
     const signal = controller.signal
+    setUrl('')
+    setCanRetry(false)
     // Register a listenr.
     signal.addEventListener('abort', () => {
       console.log('aborted!')
@@ -41,12 +48,16 @@ const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
         if (!res.ok) {
           throw new Error(data.message)
         }
-        onSuccessRef.current(data['filename'])
+        await onSuccessRef.current(data['filename'])
+        if (!signal.aborted) {
+          setCanRetry(true)
+        }
       })().catch(e => {
         if (signal.aborted || e?.name === 'AbortError' || e === 'qrcode exit') {
           return
         }
         console.log(e)
+        setCanRetry(true)
         Notification.error({
           title: 'QRcode',
           content: (
@@ -61,8 +72,8 @@ const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
     return () => {
       controller.abort('qrcode exit')
     }
-  }, [])
-  if (url === '') {
+  }, [retrySeq])
+  if (url === '' && !canRetry) {
     return <Spin />
   }
   return (
@@ -72,9 +83,15 @@ const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
         marginLeft: 'auto',
         marginRight: 'auto',
         width: 'max-content',
+        textAlign: 'center',
       }}
     >
-      <QRCodeSVG value={url} />
+      {url !== '' && <QRCodeSVG value={url} />}
+      {canRetry && (
+        <div style={{ marginTop: 12 }}>
+          <Button onClick={() => setRetrySeq(seq => seq + 1)}>刷新二维码</Button>
+        </div>
+      )}
     </div>
   )
 }

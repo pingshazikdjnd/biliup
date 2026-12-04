@@ -442,8 +442,6 @@ class Bililive(DownloadBase):
                 # logger.error(f"{self.plugin_msg}: {api} 返回内容错误: {play_info}")
                 continue
             streams = (play_info.get('playurl_info') or {}).get('playurl', {}).get('stream') or []
-            if not streams:
-                continue
             if protocol == 'hls_fmp4':
                 if self.bili_anonymous_origin:
                     if special_type in play_info.get('all_special_types', []) and not self.__login_mid:
@@ -452,6 +450,8 @@ class Bililive(DownloadBase):
                         stream_urls = await self.get_master_m3u8(api)
                         if stream_urls:
                             break
+                if not streams:
+                    continue
                 # 处理 API 信息
                 stream = streams[1] if len(streams) > 1 else streams[0]
                 for fmt in stream.get('format') or []:
@@ -464,6 +464,8 @@ class Bililive(DownloadBase):
                         if qn in {10000, 25000} and qn not in stream_urls.keys():
                             stream_urls = {}
             else:
+                if not streams:
+                    continue
                 formats = streams[0].get('format') or []
                 codecs = formats[0].get('codec') or [] if formats else []
                 if not codecs:

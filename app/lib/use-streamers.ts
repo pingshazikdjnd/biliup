@@ -122,7 +122,7 @@ export function useBiliUsers() {
   return {
     isLoading: usersLoading || profilesLoading,
     usersLoading,
-    hasUsers: (users?.length ?? 0) > 0,
+    hasUsers: usersError ? undefined : (users?.length ?? 0) > 0,
     isError: usersError || profilesError,
     biliUsers: list,
   };

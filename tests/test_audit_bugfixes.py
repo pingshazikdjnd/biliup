@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -207,6 +208,10 @@ class TestAuditCoreFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured['kwargs']['lines'], 'bda2')
         self.assertEqual(captured['kwargs']['user_cookie'], 'data/global.json')
         self.assertEqual(captured['kwargs']['up_close_reply'], False)
+        self.assertEqual(captured['kwargs']['dolby'], 1)
+        self.assertEqual(captured['kwargs']['hires'], 1)
+        self.assertEqual(captured['kwargs']['no_reprint'], 1)
+        self.assertEqual(captured['kwargs']['charging_pay'], 1)
         self.assertEqual(captured['data']['dolby'], 1)
         self.assertEqual(captured['data']['hires'], 1)
         self.assertEqual(captured['data']['no_reprint'], 1)
@@ -304,7 +309,23 @@ class TestAuditCoreFixes(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(await bili.aget_stream(10000, 'stream', 0), {})
 
-        # 短分段（5 分钟 = 300s），已运行 280s 不应误升级惩罚等级
+        # hls_fmp4 + bili_anonymous_origin=True 且 playurl.stream 为空时，仍应回退调用 get_master_m3u8
+        bili.bili_anonymous_origin = True
+        master_fallback = {10000: {'tx': {'url': {'host': 'https://h', 'base_url': '/m.m3u8?', 'extra': 'e'}}}}
+        with patch.object(
+            bili,
+            'get_play_info',
+            new=AsyncMock(return_value={'playurl_info': {'playurl': {'stream': []}}, 'all_special_types': []}),
+        ), patch.object(
+            bili,
+            'get_master_m3u8',
+            new=AsyncMock(return_value=master_fallback),
+        ) as master_mock:
+            self.assertEqual(await bili.aget_stream(10000, 'hls_fmp4', 0), master_fallback)
+            master_mock.assert_awaited_once()
+        bili.bili_anonymous_origin = False
+
+        # 短分段（5 分钟 = 300s，自愈窗口 270s）：运行 280s 不应误升级惩罚，运行 60s 快速断流应升级到 Level 1
         bili.segment_time = '00:05:00'
         bilibili_mod._BILIUP_PENALTY_STATE['99999'] = {'level': 0, 'last_time': time.time() - 280}
         room_json = {
@@ -331,7 +352,11 @@ class TestAuditCoreFixes(unittest.IsolatedAsyncioTestCase):
                 patch.object(bili, 'check_login_status', new=AsyncMock(return_value=1)), \
                 patch.object(bili, 'aget_stream', new=AsyncMock(return_value=stream_ok)):
             self.assertTrue(await bili.acheck_stream(is_check=False))
-        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['99999']['level'], 0)
+            self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['99999']['level'], 0)
+
+            bilibili_mod._BILIUP_PENALTY_STATE['99999'] = {'level': 0, 'last_time': time.time() - 60}
+            self.assertTrue(await bili.acheck_stream(is_check=False))
+            self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['99999']['level'], 1)
 
     def test_biliuprs_tags_with_braces_and_missing_url(self):
         up = biliuprs_mod.BiliWeb(
@@ -348,6 +373,7 @@ class TestAuditCoreFixes(unittest.IsolatedAsyncioTestCase):
         cover.write_bytes(b'img')
         config.data['streamers'] = {
             'wh_up': {'postprocessor': [{'webhook': 'http://example.test/hook'}]},
+            'empty_up': {'postprocessor': []},
             'mv_up': {'postprocessor': [{'mv': 'moved_dir'}, {'run': 'echo ok'}]},
         }
         handler_mod.uploaded(
@@ -357,6 +383,16 @@ class TestAuditCoreFixes(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(f1.exists())
         self.assertFalse(cover.exists())
+
+        # 空列表 postprocessor=[] 应保留本地文件不清理
+        f_keep = Path('keep_empty.mp4')
+        f_keep.write_bytes(b'keep')
+        handler_mod.uploaded(
+            'empty_up',
+            None,
+            [upload_mod.UploadBase.FileInfo(video=str(f_keep), danmaku=None)],
+        )
+        self.assertTrue(f_keep.exists())
 
         f2 = Path('vid2.mp4')
         f2.write_bytes(b'def')
@@ -374,6 +410,17 @@ class TestAuditCoreFixes(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(f2.exists())
         self.assertTrue((Path('moved_dir') / 'vid2.mp4').exists())
         self.assertIn('moved_dir', captured_inputs[0])
+
+        # mv 目标同名已存在时不得覆盖旧归档
+        f2_dup = Path('vid2.mp4')
+        f2_dup.write_bytes(b'new_content')
+        with patch.object(handler_mod.subprocess, 'check_output', return_value='ok'):
+            handler_mod.uploaded(
+                'mv_up',
+                None,
+                [upload_mod.UploadBase.FileInfo(video=str(f2_dup), danmaku=None)],
+            )
+        self.assertEqual((Path('moved_dir') / 'vid2.mp4').read_bytes(), b'def')
 
     def test_config_dump_excludes_runtime_keys_and_strips_none_for_toml(self):
         config.data.update({
@@ -465,10 +512,12 @@ class TestAuditWebFixes(AioHTTPTestCase):
 
     async def test_manual_uploads_preserves_template_uploader_and_case_insensitive_ext(self):
         captured = {}
+        done_event = threading.Event()
 
         def _fake_biliup_uploader(files, params):
             captured['files'] = files
             captured['params'] = params
+            done_event.set()
 
         with patch('biliup.uploader.biliup_uploader', side_effect=_fake_biliup_uploader):
             resp = await self.client.post('/v1/uploads', json={
@@ -476,7 +525,7 @@ class TestAuditWebFixes(AioHTTPTestCase):
                 'params': {'template_name': 'tpl1', 'uploader': 'biliup-rs', 'section_id': 123},
             })
             self.assertEqual(resp.status, 200)
-            await asyncio.sleep(0.05)
+            self.assertTrue(await asyncio.to_thread(done_event.wait, 5.0))
         self.assertEqual(captured['params']['uploader'], 'biliup-rs')
         self.assertEqual(captured['params']['section_id'], 123)
 

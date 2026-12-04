@@ -1310,6 +1310,10 @@ class DownloadBase(ABC):
         try:
             if '.m3u8' in url:
                 r = await __client_get(url)
+                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get('Location'):
+                    url = urljoin(url, r.headers['Location'])
+                    logger.info(f'{self.plugin_msg}: stream url: {url}')
+                    r = await __client_get(url)
                 import m3u8
                 m3u8_obj = m3u8.loads(r.text, uri=url)
                 if m3u8_obj.is_variant and m3u8_obj.playlists:

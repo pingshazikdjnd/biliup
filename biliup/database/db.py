@@ -38,6 +38,17 @@ def init(no_http, from_config):
     """初始化数据库"""
     first_run = not Path.cwd().joinpath("data/data.sqlite3").exists()
     if no_http and not first_run and from_config:
+        import sqlite3
+        engine.dispose()
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"备份旧数据库前执行 WAL checkpoint 失败: {e}")
         new_name = f'{DB_PATH}.backup'
         if os.path.exists(new_name):
             os.remove(new_name)

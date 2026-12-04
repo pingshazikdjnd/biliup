@@ -39,7 +39,12 @@ export default function Union() {
   } = useSWR<StudioEntity[]>('/v1/upload/streamers', fetcher)
   const { hasUsers, usersLoading } = useBiliUsers()
   const handleAddLinkClick = (event: React.MouseEvent) => {
-    if (!usersLoading && !hasUsers) {
+    if (usersLoading) {
+      event.preventDefault()
+      Toast.info('正在加载用户列表，请稍候')
+      return
+    }
+    if (hasUsers === false) {
       event.preventDefault() // 阻止Link的默认跳转事件
       change() // 运行change函数
       Notification.info({

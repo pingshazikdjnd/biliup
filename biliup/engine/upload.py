@@ -85,9 +85,13 @@ class UploadBase:
 
         # 获取文件列表
         file_list = []
-        # 数据库中保存的文件名, 不含后缀
-        save = set()
-        other_save = set()
+        # 数据库中保存的文件名（完整文件名与 stem）
+        save_names = set()
+        save_stems = set()
+        cwd_entries = [
+            file_name for file_name in os.listdir('.')
+            if os.path.isfile(file_name)
+        ]
         with SessionLocal() as db:
             db_files = (
                 db.query(models.FileList.file)
@@ -95,26 +99,50 @@ class UploadBase:
                 .filter(models.StreamerInfo.name == index)
                 .all()
             )
-            save = {
-                pathlib.Path(file_name[:-5] if file_name.endswith('.part') else file_name).stem
-                for (file_name,) in db_files
-                if file_name
-            }
-            other_db_files = (
-                db.query(models.FileList.file)
-                .join(models.StreamerInfo, models.FileList.streamer_info_id == models.StreamerInfo.id)
-                .filter(models.StreamerInfo.name != index)
-                .all()
-            )
-            other_save = {
-                pathlib.Path(file_name[:-5] if file_name.endswith('.part') else file_name).stem
-                for (file_name,) in other_db_files
-                if file_name
-            } - save
-        for file_name in os.listdir('.'):
+            for (file_name,) in db_files:
+                if not file_name:
+                    continue
+                norm = os.path.basename(file_name)
+                clean = norm[:-5] if norm.endswith('.part') else norm
+                save_names.add(clean)
+                save_stems.add(pathlib.Path(clean).stem)
+
+            # 仅对当前目录里通过子串初筛且未在当前主播 DB 精确命中的候选文件，按需核查是否归属其他主播
+            ambiguous_names = set()
+            for file_name in cwd_entries:
+                base_name = file_name[:-5] if file_name.endswith('.part') else file_name
+                if base_name in save_names:
+                    continue
+                file_stem = pathlib.Path(base_name).stem
+                if file_stem in save_stems or index in file_name:
+                    ambiguous_names.add(base_name)
+                    ambiguous_names.add(f'{base_name}.part')
+
+            other_owned_names = set()
+            if ambiguous_names:
+                other_db_files = (
+                    db.query(models.FileList.file)
+                    .join(models.StreamerInfo, models.FileList.streamer_info_id == models.StreamerInfo.id)
+                    .filter(
+                        models.StreamerInfo.name != index,
+                        models.FileList.file.in_(ambiguous_names),
+                    )
+                    .all()
+                )
+                for (file_name,) in other_db_files:
+                    if not file_name:
+                        continue
+                    norm = os.path.basename(file_name)
+                    clean = norm[:-5] if norm.endswith('.part') else norm
+                    if clean not in save_names:
+                        other_owned_names.add(clean)
+
+        for file_name in cwd_entries:
             base_name = file_name[:-5] if file_name.endswith('.part') else file_name
             file_stem = pathlib.Path(base_name).stem
-            if (file_stem in save or (index in file_name and file_stem not in other_save)) and os.path.isfile(file_name):
+            if base_name in other_owned_names:
+                continue
+            if base_name in save_names or file_stem in save_stems or index in file_name:
                 file_list.append(file_name)
         if len(file_list) == 0:
             return []
