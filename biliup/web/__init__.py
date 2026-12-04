@@ -551,7 +551,10 @@ async def streamers(request):
 @routes.post('/v1/streamers')
 async def add_lives(request):
     from biliup.app import context
-    json_data = await request.json()
+    try:
+        json_data = await request.json()
+    except Exception:
+        return web.HTTPBadRequest(text="Invalid JSON body")
     if not isinstance(json_data, dict) or not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
         return web.HTTPBadRequest(text="备注不能为空")
     similar_remark = check_similar_remark(json_data)
@@ -581,8 +584,11 @@ async def add_lives(request):
 @routes.put('/v1/streamers')
 async def lives(request):
     from biliup.app import context
-    json_data = await request.json()
-    if not isinstance(json_data, dict):
+    try:
+        json_data = await request.json()
+    except Exception:
+        return web.HTTPBadRequest(text="Invalid JSON body")
+    if not isinstance(json_data, dict) or json_data.get('id') is None:
         return web.HTTPBadRequest(text="Invalid request body")
     if not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
         return web.HTTPBadRequest(text="备注不能为空")
