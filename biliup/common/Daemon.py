@@ -1,12 +1,37 @@
 import asyncio
+import errno
 import logging
+import signal
 from signal import SIGTERM
 import sys
 import os
 import time
 import atexit
 
+import psutil
+
 logger = logging.getLogger('biliup')
+
+
+def _is_live_biliup_pid(pid: int) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not psutil.pid_exists(pid):
+        return False
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        proc_name = (proc.name() or '').lower()
+        if 'biliup' in proc_name:
+            return True
+        cmdline = proc.cmdline() or []
+        cmdline_str = ' '.join(str(arg) for arg in cmdline).lower()
+        return 'biliup' in cmdline_str
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True
+    except psutil.Error:
+        return False
 
 
 # python模拟linux的守护进程
@@ -62,23 +87,30 @@ class Daemon(object):
             # file(self.pidfile, 'w+').write('%s\n' % pid)
 
     def delpid(self):
-        os.remove(self.pidfile)
+        try:
+            os.remove(self.pidfile)
+        except FileNotFoundError:
+            pass
         # logger.debug('进程结束')
 
     def start(self):
         # 检查pid文件是否存在以探测是否存在进程
         # logger.debug('准备启动进程')
         try:
-            pf = open(self.pidfile, 'r')
-            pid = int(pf.read().strip())
-            pf.close()
-        except IOError:
+            with open(self.pidfile, 'r') as pf:
+                pid = int(pf.read().strip())
+        except (IOError, ValueError):
             pid = None
+            if os.path.exists(self.pidfile):
+                self.delpid()
 
-        if pid:
-            message = 'pidfile %s already exist. Daemon already running!\n'
-            sys.stderr.write(message % self.pidfile)
-            sys.exit(1)
+        if pid is not None:
+            if _is_live_biliup_pid(pid):
+                message = 'pidfile %s already exist. Daemon already running!\n'
+                sys.stderr.write(message % self.pidfile)
+                sys.exit(1)
+            logger.warning(f'检测到陈旧或非 biliup 的 PID 文件 {self.pidfile} (pid={pid})，自动清理后继续启动')
+            self.delpid()
 
         # 启动监控
         self._daemonize()
@@ -87,30 +119,59 @@ class Daemon(object):
     def stop(self):
         # 从pid文件中获取pid
         try:
-            pf = open(self.pidfile, 'r')
-            pid = int(pf.read().strip())
-            pf.close()
-        except IOError:
+            with open(self.pidfile, 'r') as pf:
+                pid = int(pf.read().strip())
+        except (IOError, ValueError):
             pid = None
 
-        if not pid:  # 重启不报错
+        if not pid or pid <= 0:  # 重启不报错
+            if pid is not None and pid <= 0:
+                self.delpid()
             message = 'pidfile %s does not exist. Daemon not running!\n'
             sys.stderr.write(message % self.pidfile)
             return
 
+        if not _is_live_biliup_pid(pid):
+            logger.warning(f'检测到陈旧或非 biliup 的 PID 文件 {self.pidfile} (pid={pid})，自动清理后退出')
+            self.delpid()
+            return
+
         # 杀进程
+        deadline = time.monotonic() + 10.0
         try:
-            while 1:
+            while True:
                 os.killpg(os.getpgid(pid), SIGTERM)
+                if time.monotonic() >= deadline:
+                    logger.warning(f'停止守护进程超时 (pid={pid})，尝试强制终止')
+                    sigkill = getattr(signal, 'SIGKILL', None)
+                    if sigkill is not None:
+                        kill_esrch = False
+                        try:
+                            os.killpg(os.getpgid(pid), sigkill)
+                        except OSError as kill_err:
+                            if kill_err.errno != errno.ESRCH:
+                                raise
+                            kill_esrch = True
+                        if not kill_esrch:
+                            kill_deadline = time.monotonic() + 2.0
+                            while time.monotonic() < kill_deadline:
+                                try:
+                                    os.kill(pid, 0)
+                                except OSError as probe_err:
+                                    if isinstance(probe_err, ProcessLookupError) or probe_err.errno == errno.ESRCH:
+                                        break
+                                if not _is_live_biliup_pid(pid):
+                                    break
+                                time.sleep(0.1)
+                    self.delpid()
+                    break
                 time.sleep(0.1)
                 # os.system('hadoop-daemon.sh stop datanode')
                 # os.system('hadoop-daemon.sh stop tasktracker')
                 # os.remove(self.pidfile)
         except OSError as err:
-            err = str(err)
-            if err.find('No such process') > 0:
-                if os.path.exists(self.pidfile):
-                    os.remove(self.pidfile)
+            if err.errno == errno.ESRCH:
+                self.delpid()
             else:
                 print(str(err))
                 sys.exit(1)

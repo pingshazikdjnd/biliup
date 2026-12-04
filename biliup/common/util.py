@@ -25,7 +25,20 @@ DEFAULT_TIMEOUT = httpx.Timeout(
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_CONNECTION_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=100)
 
-client = httpx.AsyncClient(
+
+class _RetryingAsyncClient(httpx.AsyncClient):
+    async def send(self, request, *args, **kwargs):
+        max_retries = max(0, int(DEFAULT_MAX_RETRIES))
+        for attempt in range(max_retries + 1):
+            try:
+                return await super().send(request, *args, **kwargs)
+            except (httpx.ConnectTimeout, httpx.ConnectError):
+                if attempt >= max_retries:
+                    raise
+                await asyncio.sleep(0.5 * (attempt + 1))
+
+
+client = _RetryingAsyncClient(
     http2=True,
     follow_redirects=True,
     timeout=DEFAULT_TIMEOUT,

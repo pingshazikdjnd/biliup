@@ -56,6 +56,7 @@ class DanmakuClient(IDanmakuClient):
         self.__dm_queue: Optional[asyncio.Queue] = None
         self.__record_task: Optional[asyncio.Task] = None
         self.__print_task: Optional[asyncio.Task] = None
+        self.__loop: Optional[asyncio.AbstractEventLoop] = None
 
         if 'http://' == url[:7] or 'https://' == url[:8]:
             self.__url = url
@@ -198,7 +199,8 @@ class DanmakuClient(IDanmakuClient):
                         except:
                             pass
                         fmt_file_name = None
-                        self.__record_task.cancel()
+                        if self.__record_task is not None:
+                            self.__record_task.cancel()
                         return
                     else: # 正常弹幕
                         # 完整弹幕记录
@@ -289,42 +291,81 @@ class DanmakuClient(IDanmakuClient):
 
         async def __init():
             logger.info(f'开始弹幕录制: {self.__url}')
-            self.__record_task = asyncio.create_task(self.__run())
-            init_event.set()
             try:
-                await self.__record_task
-            except asyncio.CancelledError:
-                pass
-            self.__record_task = None
-            logger.info(f'结束弹幕录制: {self.__url}')
+                self.__loop = asyncio.get_running_loop()
+                self.__record_task = asyncio.create_task(self.__run(init_event))
+                try:
+                    await self.__record_task
+                except asyncio.CancelledError:
+                    pass
+            finally:
+                init_event.set()
+                self.__record_task = None
+                self.__loop = None
+                logger.info(f'结束弹幕录制: {self.__url}')
 
-        threading.Thread(target=asyncio.run, args=(__init(),)).start()
+        threading.Thread(target=asyncio.run, args=(__init(),), daemon=True).start()
         # 等待初始化完成避免未初始化完成的时候就停止任务
-        init_event.wait()
+        if not init_event.wait(timeout=10):
+            logger.warning(f"{DanmakuClient.__name__}:{self.__url}: 弹幕初始化超时")
 
     def save(self, file_name: Optional[str] = None):
-        if self.__record_task:
+        record_task = self.__record_task
+        loop = self.__loop
+        dm_queue = self.__dm_queue
+        if (
+            record_task is not None
+            and not record_task.done()
+            and loop is not None
+            and not loop.is_closed()
+            and dm_queue is not None
+        ):
             logger.debug(f"{DanmakuClient.__name__}:{self.__url}: 弹幕save")
-            init_event = threading.Event()
-            self.__dm_queue.put_nowait({
-                "msg_type": "save",
-                "file_name": file_name,
-                "callback": lambda: init_event.set()
-            })
-            init_event.wait()
+            done_event = threading.Event()
+            try:
+                loop.call_soon_threadsafe(
+                    dm_queue.put_nowait,
+                    {
+                        "msg_type": "save",
+                        "file_name": file_name,
+                        "callback": lambda: done_event.set(),
+                    },
+                )
+            except RuntimeError:
+                logger.warning(f"{DanmakuClient.__name__}:{self.__url}: 弹幕保存跳过，事件循环已关闭")
+                return
+            if not done_event.wait(timeout=10):
+                logger.warning(f"{DanmakuClient.__name__}:{self.__url}: 弹幕保存超时 ({file_name})")
 
     def stop(self):
-        if self.__record_task:
+        record_task = self.__record_task
+        loop = self.__loop
+        dm_queue = self.__dm_queue
+        if (
+            record_task is not None
+            and not record_task.done()
+            and loop is not None
+            and not loop.is_closed()
+            and dm_queue is not None
+        ):
             logger.debug(f"{DanmakuClient.__name__}:{self.__url}: 弹幕stop")
-            self.__dm_queue.put_nowait({
-                "msg_type": "stop",
-            })
+            try:
+                loop.call_soon_threadsafe(
+                    dm_queue.put_nowait,
+                    {
+                        "msg_type": "stop",
+                    },
+                )
+            except RuntimeError:
+                pass
 
-    async def __run(self):
+    async def __run(self, init_event: Optional[threading.Event] = None):
         try:
             self.__dm_queue = asyncio.Queue()
             self.__hs = aiohttp.ClientSession()
             self.__print_task = asyncio.create_task(self.__print_danmaku())
+            if init_event is not None:
+                init_event.set()
             while True:
                 danmaku_tasks = []
                 try:
@@ -354,6 +395,8 @@ class DanmakuClient(IDanmakuClient):
                         await self.__ws.close()
                 await asyncio.sleep(30)
         finally:
+            if init_event is not None:
+                init_event.set()
             if self.__print_task:
                 self.__print_task.cancel()
                 await asyncio.wait([self.__print_task])

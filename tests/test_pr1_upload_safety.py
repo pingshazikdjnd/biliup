@@ -947,7 +947,7 @@ class TestPR1UploadSafety(unittest.TestCase):
                     sys.path.remove(tmpdir)
                 sys.modules.pop('_spawn_pipe_helper', None)
 
-    # 15. P1-1a: process 在 downloaded_processor 完成及 UPLOAD 派发前保持 url_status == 1，阻止 singleton_check 抢跑；保留 DOWNLOADED 兼容注册
+    # 15. P1-1a: process 在 downloaded_processor 完成前保持 url_status == 1，阻止 singleton_check 抢跑；在 finally 重置 url_status 后再派发 UPLOAD；保留 DOWNLOADED 兼容注册
     def test_p1_1_process_holds_url_status_through_downloaded_processor_and_upload_dispatch(self):
         streamer = 'p11_proc_streamer'
         url = 'http://p11-proc.test/live'
@@ -1004,7 +1004,7 @@ class TestPR1UploadSafety(unittest.TestCase):
             [
                 ('download', 1),
                 ('downloaded_processor', 1),
-                ('send_upload', 1, UPLOAD, True),
+                ('send_upload', 0, UPLOAD, True),
             ],
         )
         self.assertEqual(pi.url_status[url], 0)

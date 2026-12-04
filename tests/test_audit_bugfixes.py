@@ -347,6 +347,7 @@ class TestAuditCoreFixes(unittest.IsolatedAsyncioTestCase):
         fake_resp.raise_for_status = MagicMock()
         stream_ok = {10000: {'tx': {'url': {'host': 'https://h', 'base_url': '/b?', 'extra': 'e'}}}}
         with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
                 patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=fake_resp)), \
                 patch.object(bili, 'update_wbi', new=AsyncMock()), \
                 patch.object(bili, 'check_login_status', new=AsyncMock(return_value=1)), \
