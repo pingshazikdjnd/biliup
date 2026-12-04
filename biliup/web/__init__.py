@@ -552,7 +552,7 @@ async def streamers(request):
 async def add_lives(request):
     from biliup.app import context
     json_data = await request.json()
-    if not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
+    if not isinstance(json_data, dict) or not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
         return web.HTTPBadRequest(text="备注不能为空")
     similar_remark = check_similar_remark(json_data)
     if similar_remark:
@@ -582,6 +582,10 @@ async def add_lives(request):
 async def lives(request):
     from biliup.app import context
     json_data = await request.json()
+    if not isinstance(json_data, dict):
+        return web.HTTPBadRequest(text="Invalid request body")
+    if not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
+        return web.HTTPBadRequest(text="备注不能为空")
     # old = LiveStreamers.get_by_id(json_data['id'])
     # if check_similar_remark(json_data):
     #     return web.HTTPBadRequest(text=f"{json_data['remark']} 与现存备注存在部分重复，禁止修改")
@@ -589,8 +593,6 @@ async def lives(request):
         old = db.get(LiveStreamers, json_data['id'])
         if old is None:
             return web.HTTPNotFound(text="Streamer not found")
-        if not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
-            return web.HTTPBadRequest(text="备注不能为空")
         old_url = old.url
         # 如果备注修改，才需要检查是否与现存备注存在部分重复（排除当前记录自身）
         if json_data['remark'] != old.remark:

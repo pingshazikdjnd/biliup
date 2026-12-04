@@ -40,15 +40,22 @@ def init(no_http, from_config):
     if no_http and not first_run and from_config:
         import sqlite3
         engine.dispose()
+        conn = sqlite3.connect(DB_PATH)
         try:
-            conn = sqlite3.connect(DB_PATH)
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                conn.execute("PRAGMA journal_mode=DELETE")
-            finally:
-                conn.close()
-        except Exception as e:
-            logger.warning(f"备份旧数据库前执行 WAL checkpoint 失败: {e}")
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy = row[0] if row else 0
+            mode_row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+            journal_mode = str(mode_row[0]).lower() if mode_row else ""
+        finally:
+            conn.close()
+        wal_path = f'{DB_PATH}-wal'
+        if busy != 0 or journal_mode != 'delete' or os.path.exists(wal_path):
+            msg = (
+                f"无法安全备份旧数据库 {DB_PATH}：WAL checkpoint 未完成 "
+                f"(busy={busy}, journal_mode={journal_mode!r})，请先关闭占用数据库的进程后重试"
+            )
+            print(msg)
+            raise RuntimeError(msg)
         new_name = f'{DB_PATH}.backup'
         if os.path.exists(new_name):
             os.remove(new_name)

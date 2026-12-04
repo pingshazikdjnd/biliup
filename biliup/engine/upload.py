@@ -109,6 +109,7 @@ class UploadBase:
 
             # 仅对当前目录里通过子串初筛且未在当前主播 DB 精确命中的候选文件，按需核查是否归属其他主播
             ambiguous_names = set()
+            ambiguous_stems = set()
             for file_name in cwd_entries:
                 base_name = file_name[:-5] if file_name.endswith('.part') else file_name
                 if base_name in save_names:
@@ -117,8 +118,11 @@ class UploadBase:
                 if file_stem in save_stems or index in file_name:
                     ambiguous_names.add(base_name)
                     ambiguous_names.add(f'{base_name}.part')
+                    if base_name.endswith('.xml'):
+                        ambiguous_stems.add(file_stem)
 
             other_owned_names = set()
+            other_owned_stems = set()
             if ambiguous_names:
                 other_db_files = (
                     db.query(models.FileList.file)
@@ -136,11 +140,42 @@ class UploadBase:
                     clean = norm[:-5] if norm.endswith('.part') else norm
                     if clean not in save_names:
                         other_owned_names.add(clean)
+                        stem = pathlib.Path(clean).stem
+                        if stem not in save_stems:
+                            other_owned_stems.add(stem)
+
+            # 若目录中存在伴随 .xml（不会入库 FileList），额外核查同 stem 的其他扩展名视频是否归属其他主播
+            missing_xml_stems = ambiguous_stems - other_owned_stems - save_stems
+            if missing_xml_stems:
+                stem_candidates = set()
+                for stem in missing_xml_stems:
+                    for ext in media_extensions:
+                        stem_candidates.add(f'{stem}{ext}')
+                        stem_candidates.add(f'{stem}{ext}.part')
+                xml_owner_files = (
+                    db.query(models.FileList.file)
+                    .join(models.StreamerInfo, models.FileList.streamer_info_id == models.StreamerInfo.id)
+                    .filter(
+                        models.StreamerInfo.name != index,
+                        models.FileList.file.in_(stem_candidates),
+                    )
+                    .all()
+                )
+                for (file_name,) in xml_owner_files:
+                    if not file_name:
+                        continue
+                    norm = os.path.basename(file_name)
+                    clean = norm[:-5] if norm.endswith('.part') else norm
+                    stem = pathlib.Path(clean).stem
+                    if stem not in save_stems:
+                        other_owned_stems.add(stem)
 
         for file_name in cwd_entries:
             base_name = file_name[:-5] if file_name.endswith('.part') else file_name
             file_stem = pathlib.Path(base_name).stem
             if base_name in other_owned_names:
+                continue
+            if base_name.endswith('.xml') and file_stem in other_owned_stems:
                 continue
             if base_name in save_names or file_stem in save_stems or index in file_name:
                 file_list.append(file_name)

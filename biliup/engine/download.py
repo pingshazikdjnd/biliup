@@ -1314,10 +1314,11 @@ class DownloadBase(ABC):
                     url = urljoin(url, r.headers['Location'])
                     logger.info(f'{self.plugin_msg}: stream url: {url}')
                     r = await __client_get(url)
+                effective_url = str(getattr(r, 'url', None) or url)
                 import m3u8
-                m3u8_obj = m3u8.loads(r.text, uri=url)
+                m3u8_obj = m3u8.loads(r.text, uri=effective_url)
                 if m3u8_obj.is_variant and m3u8_obj.playlists:
-                    url = urljoin(url, m3u8_obj.playlists[0].uri)
+                    url = urljoin(effective_url, m3u8_obj.playlists[0].uri)
                     logger.info(f'{self.plugin_msg}: stream url: {url}')
                     r = await __client_get(url)
             else:  # 处理 Flv
