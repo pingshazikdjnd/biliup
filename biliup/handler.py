@@ -644,37 +644,57 @@ def uploaded(name, live_cover_path, data: List):
         if i.danmaku is not None:
             file_list.append(i.danmaku)
 
-    for post_processor in post_processor:
-        if  ( # 兼容新WEB字段
-                isinstance(post_processor, str)
-                and
-                post_processor == 'rm'
-            ) or (
-                isinstance(post_processor, dict)
-                and
-                post_processor.get('rm')
-            ):
+    has_file_action = False
+    for item in post_processor:
+        if (
+            (isinstance(item, str) and item == 'rm')
+            or (isinstance(item, dict) and (item.get('rm') or item.get('mv') or item.get('run')))
+        ):
+            has_file_action = True
+            break
+
+    if not has_file_action:
+        # 仅配置了 webhook 等非文件处置后处理时，沿用默认清理避免重复上传同一文件
+        if live_cover_path is not None:
+            UploadBase.remove_file(live_cover_path)
+        return UploadBase.remove_filelist(data)
+
+    for item in post_processor:
+        if (  # 兼容新WEB字段
+            isinstance(item, str)
+            and item == 'rm'
+        ) or (
+            isinstance(item, dict)
+            and item.get('rm')
+        ):
             # 删除封面
             if live_cover_path is not None:
                 UploadBase.remove_file(live_cover_path)
             UploadBase.remove_filelist(data)
             continue
-        if post_processor.get('mv'):
+        if not isinstance(item, dict):
+            continue
+        if item.get('mv'):
+            new_file_list = []
             for file in file_list:
                 path = Path(file)
-                dest = Path(post_processor['mv'])
+                dest = Path(item['mv'])
                 if not dest.is_dir():
                     dest.mkdir(parents=True, exist_ok=True)
+                target_path = dest / path.name
                 try:
-                    shutil.move(path, dest / path.name)
+                    shutil.move(path, target_path)
                 except Exception as e:
                     logger.exception(e)
+                    new_file_list.append(file)
                     continue
-                logger.info(f"move to {(dest / path.name).absolute()}")
-        if post_processor.get('run'):
+                new_file_list.append(str(target_path))
+                logger.info(f"move to {target_path.absolute()}")
+            file_list = new_file_list
+        if item.get('run'):
             try:
                 process_output = subprocess.check_output(
-                    post_processor['run'], shell=True,
+                    item['run'], shell=True,
                     input=reduce(lambda x, y: x + str(Path(y).absolute()) + '\n', file_list, ''),
                     stderr=subprocess.STDOUT, text=True)
                 logger.info(process_output.rstrip())

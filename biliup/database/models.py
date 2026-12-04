@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any
 
-from sqlalchemy import create_engine, ForeignKey, JSON, TEXT, MetaData
+from sqlalchemy import create_engine, event, ForeignKey, JSON, TEXT, MetaData
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import Mapped, mapped_column, relationship, DeclarativeBase
 
@@ -29,6 +29,24 @@ engine = create_engine(
     DB_URL, connect_args={"check_same_thread": False}
     # echo=True,  # 显示执行的 SQL 记录, 仅调试用, 发布前请注释
 )
+
+
+@event.listens_for(engine, "connect")
+def _configure_sqlite_pragmas(dbapi_connection, _connection_record):
+    cursor = None
+    try:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+    except Exception:
+        pass
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
 
 convention = {
     "ix": 'ix_%(column_0_label)s',
@@ -80,7 +98,7 @@ class StreamerInfo(BaseModel):
     title: Mapped[str] = mapped_column(nullable=False)  # 直播标题
     date: Mapped[datetime] = mapped_column(nullable=False)  # 开播时间
     live_cover_path: Mapped[str] = mapped_column(nullable=False)  # 封面存储路径
-    filelist: Mapped[List["FileList"]] = relationship(back_populates="streamerinfo")
+    filelist: Mapped[List["FileList"]] = relationship(back_populates="streamerinfo", cascade="all, delete-orphan")
 
 
 class FileList(BaseModel):
@@ -146,8 +164,8 @@ class LiveStreamers(BaseModel):
     filename_prefix: Mapped[str] = mapped_column(nullable=True)  # filename_prefix 支持模板
     time_range: Mapped[str] = mapped_column(nullable=True)  # 录制时间范围
     excluded_keywords = mapped_column(JSON(), nullable=True) # 不录制关键词
-    # 外键, 对应 UploadStreamers, 且启用级联删除
-    upload_streamers_id = mapped_column(ForeignKey("uploadstreamers.id", ondelete="CASCADE"), nullable=True)
+    # 外键, 对应 UploadStreamers, 删除模板时置空避免级联误删直播间
+    upload_streamers_id = mapped_column(ForeignKey("uploadstreamers.id", ondelete="SET NULL"), nullable=True)
     uploadstreamers: Mapped[UploadStreamers] = relationship(back_populates="livestreamers")
     format: Mapped[str] = mapped_column(nullable=True)  # 视频格式
     override = mapped_column(JSON(), nullable=True)  # 覆写配置

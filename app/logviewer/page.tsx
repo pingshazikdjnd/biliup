@@ -12,6 +12,8 @@ import { AuthGuard } from '../lib/auth-guard'
 import ProtectedLayout from '../lib/protected-layout'
 import { proxy } from '../lib/api-streamer'
 
+const MAX_LOG_LINES = 2000
+
 // 日志内容组件
 interface LogContentProps {
   logs: string[];
@@ -20,14 +22,24 @@ interface LogContentProps {
 
 const LogContent = ({ logs, isLoading }: LogContentProps) => {
   const logContainerRef = useRef<HTMLDivElement>(null)
+  const autoScrollRef = useRef(true)
 
-  useEffect(() => {
-    if (isLoading || logs.length === 0) return
+  const handleScroll = () => {
     const container = logContainerRef.current
     if (!container) return
-    // 50px 容许：接近底部时自动滚动到底部
-    const diff = container.scrollHeight - container.scrollTop
-    if (diff - container.clientHeight <= 50) {
+    const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight
+    autoScrollRef.current = distanceFromBottom <= 50
+  }
+
+  useEffect(() => {
+    if (isLoading) {
+      autoScrollRef.current = true
+      return
+    }
+    if (logs.length === 0) return
+    const container = logContainerRef.current
+    if (!container) return
+    if (autoScrollRef.current) {
       container.scrollTop = container.scrollHeight
     }
   }, [logs, isLoading])
@@ -44,6 +56,7 @@ const LogContent = ({ logs, isLoading }: LogContentProps) => {
     <div
       className="log-container"
       ref={logContainerRef}
+      onScroll={handleScroll}
       style={{
         height: 'calc(100% - 40px)', // 减去 tabs 的高度
         maxHeight: 'calc(100vh - 180px)', // 设置最大高度
@@ -110,16 +123,15 @@ function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoadin
     }
 
     // 创建新的WebSocket连接
-    const isDev = process.env.NODE_ENV === 'development';
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const server = isDev
-      ? process.env.NEXT_PUBLIC_API_SERVER?.replace(/^http/, 'ws') // 使用环境变量中配置的API服务器地址
+    const configuredApi = process.env.NEXT_PUBLIC_API_SERVER?.trim();
+    const server = configuredApi
+      ? configuredApi.replace(/^http/i, 'ws').replace(/\/+$/, '')
       : `${protocol}//${window.location.host}`;
     
     // 获取认证信息
     const auth = typeof window !== 'undefined' ? localStorage.getItem('auth') : null;
     // 由于WebSocket API不支持自定义头部，我们将认证信息作为URL参数传递
-    // 注意：这不是最佳安全实践，但在当前架构下是可行的解决方案
     const wsUrl = auth 
       ? `${server}/ws/logs?file=${activeTab}.log&authorization=Basic%20${encodeURIComponent(auth)}`
       : `${server}/ws/logs?file=${activeTab}.log`;
@@ -136,22 +148,16 @@ function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoadin
 
     ws.onmessage = (event) => {
       if (wsRef.current !== ws) return
-      setLogs((prev: string[]) => [...prev, event.data])
+      setLogs((prev: string[]) => {
+        const next = prev.length >= MAX_LOG_LINES ? prev.slice(prev.length - MAX_LOG_LINES + 1) : prev
+        return [...next, event.data]
+      })
     }
 
     ws.onerror = (error) => {
       if (wsRef.current !== ws) return
       console.error('WebSocket错误:', error)
-
-      // 检查是否是连接建立前WebSocket已关闭的错误
-      // 这种情况通常发生在组件卸载或用户切换标签时
-      if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-        console.log('WebSocket在连接建立前已关闭')
-      } else {
-        // 其他错误仍然显示Toast提示
-        Toast.error('连接错误，请重试')
-      }
-
+      Toast.error('连接错误，请重试')
       setIsLoading(false)
     }
 
@@ -244,6 +250,7 @@ function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoadin
         >
           <Tabs
             type="line"
+            keepDOM={false}
             style={{
               marginTop: -20,
               marginBottom: -20

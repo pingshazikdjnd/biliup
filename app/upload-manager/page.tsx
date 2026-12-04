@@ -6,6 +6,7 @@ import {
   List,
   Popconfirm,
   Notification,
+  Toast,
   Typography,
   Modal,
   Transfer,
@@ -36,9 +37,9 @@ export default function Union() {
     error,
     isLoading,
   } = useSWR<StudioEntity[]>('/v1/upload/streamers', fetcher)
-  const { biliUsers } = useBiliUsers()
+  const { hasUsers, usersLoading } = useBiliUsers()
   const handleAddLinkClick = (event: React.MouseEvent) => {
-    if (biliUsers.length === 0) {
+    if (!usersLoading && !hasUsers) {
       event.preventDefault() // 阻止Link的默认跳转事件
       change() // 运行change函数
       Notification.info({
@@ -62,23 +63,37 @@ export default function Union() {
   const [selectEntity, setSelectEntity] = useState<StudioEntity>()
   const showDialog = (entity: StudioEntity) => {
     setSelectEntity(entity)
+    setSelectFiles([])
+    setTransferData([])
     setVisibleModal(true)
   }
   const handleOk = async () => {
-    await sendRequest('/v1/uploads', {
-      arg: {
-        files: selectFiles,
-        params: selectEntity,
-      },
-    })
-    setVisibleModal(false)
+    if (!selectFiles || selectFiles.length === 0) {
+      Toast.warning('请先选择要上传的文件')
+      return
+    }
+    try {
+      await sendRequest('/v1/uploads', {
+        arg: {
+          files: selectFiles,
+          params: selectEntity,
+        },
+      })
+      Toast.success('已提交上传任务')
+      setVisibleModal(false)
+    } catch (e: any) {
+      Notification.error({
+        title: '上传提交失败',
+        content: e?.message || '请求失败',
+      })
+    }
   }
   const handleCancel = () => {
     setVisibleModal(false)
-    console.log('Cancel button clicked')
   }
   const handleAfterClose = () => {
-    console.log('After Close callback executed')
+    setSelectFiles([])
+    setTransferData([])
   }
   const { data: fileList } = useSWR<FileList[]>('/v1/videos', fetcher)
   const data = fileList?.map(v => {

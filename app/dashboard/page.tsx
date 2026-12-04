@@ -32,43 +32,18 @@ import Global from '../ui/plugins/global'
 import Developer from '../ui/plugins/developer'
 
 
-const Dashboard: React.FC = () => {
+const DashboardContent: React.FC = () => {
   const { Header, Content } = Layout
   const { data: entity, error, isLoading } = useSWR('/v1/configuration', fetcher)
   const { trigger } = useSWRMutation('/v1/configuration', put)
   const formRef = useRef<FormApi>()
-  // const [formKey, setFormKey] = useState(0); // 初始化一个key
-  // 触发表单重新挂载
-  // const remountForm = () => {
-  //     setFormKey((prevKey) => prevKey + 1); // 更新key的值
-  // };
-
-  // const [labelPosition, setLabelPosition] = useState<
-  //     "top" | "left" | "inset"
-  // >("inset");
-  // useEffect(() => {
-  //     const unRegister = registerMediaQuery(responsiveMap.lg, {
-  //         match: () => {
-  //             setLabelPosition("left");
-  //         },
-  //         unmatch: () => {
-  //             setLabelPosition("top");
-  //         },
-  //     });
-  //     return () => unRegister();
-  // }, []);
-
-  // useEffect(() => {
-  //     remountForm();
-  // }, [entity]);
-
   const { biliUsers } = useBiliUsers()
 
   if (isLoading) {
-    return <>Loading</>
+    return <div style={{ padding: 24 }}>Loading...</div>
   }
   if (error) {
-    return <> error {JSON.stringify(error)}</>
+    return <div style={{ padding: 24 }}>加载配置失败：{error?.message || String(error)}</div>
   }
 
   const list = biliUsers?.map(item => {
@@ -82,14 +57,9 @@ const Dashboard: React.FC = () => {
       ),
     }
   })
-  // const handleSelectChange = (value) => {
-  //         let text = value === 'male' ? 'Hi male' : 'Hi female!';
-  //         formRef.current?.setValue('Note', text);
-  //     };
 
   return (
-    <AuthGuard>
-      <ProtectedLayout>
+    <>
         <Header
           style={{
             backgroundColor: 'var(--semi-color-bg-1)',
@@ -196,7 +166,7 @@ const Dashboard: React.FC = () => {
                           {Object.entries(plugins)
                             .filter(([key]) => key !== 'Cookie')
                             .map(([key, Plugin]) => (
-                              <Plugin entity={entity} list={list} />
+                              <Plugin key={key} entity={entity} list={list} />
                             ))}
                           <plugins.Cookie entity={entity} list={list} />
                         </Collapse>
@@ -214,6 +184,15 @@ const Dashboard: React.FC = () => {
             </div>
           </main>
         </Content>
+    </>
+  )
+}
+
+const Dashboard: React.FC = () => {
+  return (
+    <AuthGuard>
+      <ProtectedLayout>
+        <DashboardContent />
       </ProtectedLayout>
     </AuthGuard>
   )

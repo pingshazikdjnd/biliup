@@ -345,18 +345,23 @@ async def cookie_login(request):
 #     pass
 
 
-def check_similar_remark(json_data):
+def check_similar_remark(json_data, exclude_remark=None):
     '''
     :return: similar remark or None
     '''
+    remark = json_data.get('remark')
+    if not remark:
+        return None
     _cache = copy.deepcopy(config.get('streamers', {}))
     for fname, data in _cache.items():
+        if exclude_remark is not None and fname == exclude_remark:
+            continue
         if (
-            json_data['remark'] in fname
+            remark in fname
             or
-            fname in json_data['remark']
+            fname in remark
         ) and (
-            json_data['url'] != data['url']
+            json_data.get('url') != data.get('url')
         ):
             return fname
     return None
@@ -458,7 +463,9 @@ async def qrcode_login(request):
 
 @routes.get('/api/check_tag')
 async def tag_check(request):
-    tag = request.rel_url.query['tag']
+    tag = request.rel_url.query.get('tag', '').strip()
+    if not tag:
+        return web.HTTPBadRequest(text="缺少 tag 参数")
 
     def _do_check_tag():
         with _bili_client() as bili:
@@ -469,6 +476,9 @@ async def tag_check(request):
     except requests.Timeout:
         logger.warning('check_tag timeout for tag=%s', tag)
         return web.HTTPGatewayTimeout(text="tag check timeout")
+    except Exception as e:
+        logger.warning('check_tag error for tag=%s: %s', tag, e)
+        return web.HTTPBadGateway(text="tag check failed")
     if passed:
         return web.json_response({"status": 200})
     return web.HTTPBadRequest(text="标签违禁")
@@ -476,8 +486,8 @@ async def tag_check(request):
 
 @routes.get('/v1/videos')
 async def streamers(request):
-    media_extensions = ['.mp4', '.flv', '.3gp', '.webm', '.mkv', '.ts']
-    _blacklist = ['next-env.d.ts']
+    media_extensions = {'.mp4', '.flv', '.3gp', '.webm', '.mkv', '.ts'}
+    _blacklist = {'next-env.d.ts'}
     # 获取文件列表
     file_list = []
     i = 1
@@ -485,9 +495,13 @@ async def streamers(request):
         if file_name in _blacklist:
             continue
         name, ext = os.path.splitext(file_name)
-        if ext in media_extensions:
-            file_list.append({'key': i, 'name': file_name, 'updateTime': os.path.getmtime(file_name),
-                              'size': os.path.getsize(file_name)})
+        if ext.lower() in media_extensions:
+            try:
+                st = os.stat(file_name)
+            except OSError:
+                continue
+            file_list.append({'key': i, 'name': file_name, 'updateTime': st.st_mtime,
+                              'size': st.st_size})
             i += 1
     return web.json_response(file_list)
 
@@ -574,9 +588,9 @@ async def lives(request):
         if old is None:
             return web.HTTPNotFound(text="Streamer not found")
         old_url = old.url
-        # 如果备注修改，才需要检查是否与现存备注存在部分重复
+        # 如果备注修改，才需要检查是否与现存备注存在部分重复（排除当前记录自身）
         if json_data['remark'] != old.remark:
-            similar_remark = check_similar_remark(json_data)
+            similar_remark = check_similar_remark(json_data, exclude_remark=old.remark)
             if similar_remark:
                 return web.HTTPBadRequest(text=f"{json_data['remark']} 与现存备注 {similar_remark} 存在部分重复，禁止修改")
         uid = json_data.get('upload_id')
@@ -653,31 +667,41 @@ async def streamers(request):
 async def streamers_post(request):
     json_data = await request.json()
     with SessionLocal() as db:
-        if "id" in json_data.keys():  # 前端未区分更新和新建, 暂时从后端区分
-            db.execute(update(UploadStreamers), [json_data])
-            id = json_data["id"]
+        record_id = json_data.get("id")
+        if record_id is not None:  # 前端未区分更新和新建, 暂时从后端区分
+            existing = db.get(UploadStreamers, record_id)
+            if existing is None:
+                return web.HTTPNotFound(text="Upload streamer not found")
+            filtered = UploadStreamers.filter_parameters(json_data)
+            db.execute(update(UploadStreamers), [filtered])
+            db.commit()
+            id = record_id
         else:
-            to_save = UploadStreamers(**UploadStreamers.filter_parameters(json_data))
+            filtered = UploadStreamers.filter_parameters(json_data)
+            filtered.pop("id", None)
+            to_save = UploadStreamers(**filtered)
             db.add(to_save)
             db.commit()
             id = to_save.id
-        db.commit()
         config.load_from_db(db)
-        # res = to_save.as_dict()
-        # return web.json_response(res)
         return web.json_response(db.get(UploadStreamers, id).as_dict())
 
 
 @routes.put('/v1/upload/streamers')
 async def streamers_put(request):
     json_data = await request.json()
+    record_id = json_data.get("id")
+    if record_id is None:
+        return web.HTTPBadRequest(text="Missing id")
     with SessionLocal() as db:
-        # UploadStreamers.update(**json_data)
-        db.execute(update(UploadStreamers), [json_data])
+        existing = db.get(UploadStreamers, record_id)
+        if existing is None:
+            return web.HTTPNotFound(text="Upload streamer not found")
+        filtered = UploadStreamers.filter_parameters(json_data)
+        db.execute(update(UploadStreamers), [filtered])
         db.commit()
         config.load_from_db(db)
-        # return web.json_response(UploadStreamers.get_dict(id=json_data['id']))
-        return web.json_response(db.get(UploadStreamers, json_data['id']).as_dict())
+        return web.json_response(db.get(UploadStreamers, record_id).as_dict())
 
 
 @routes.get('/v1/users')
@@ -783,11 +807,21 @@ async def users(request):
 @routes.post('/v1/uploads')
 async def m_upload(request):
     from ..uploader import biliup_uploader
-    json_data = await request.json()
-    json_data['params']['uploader'] = 'stream_gears'
-    json_data['params']['name'] = json_data['params']['template_name']
-    # json_data['params']['extra_fields'] = "{\"is_only_self\": 1}"
-    threading.Thread(target=biliup_uploader, args=(json_data['files'], json_data['params'])).start()
+    try:
+        json_data = await request.json()
+    except Exception:
+        return web.HTTPBadRequest(text="Invalid JSON body")
+    if not isinstance(json_data, dict):
+        return web.HTTPBadRequest(text="Invalid request body")
+    files = json_data.get('files')
+    params = json_data.get('params')
+    if not isinstance(files, list) or not files or not isinstance(params, dict):
+        return web.HTTPBadRequest(text="Missing files or params")
+    upload_params = dict(params)
+    if not upload_params.get('uploader'):
+        upload_params['uploader'] = 'biliup-rs'
+    upload_params['name'] = upload_params.get('template_name') or upload_params.get('name') or 'manual_upload'
+    threading.Thread(target=biliup_uploader, args=(files, upload_params), daemon=True).start()
     return web.json_response({'status': 'ok'})
 
 
@@ -1035,15 +1069,21 @@ def _read_last_n_complete_lines(file_path, n=50):
             return [], 0, observed_size, file_id
 
         read_pos = consumed_offset
-        data = b''
-        lines = []
-        while read_pos > 0 and len(lines) <= n:
-            read_size = min(block_size, read_pos)
+        chunks = []
+        newline_count = 0
+        total_read = 0
+        max_scan_bytes = WS_LOG_MAX_CHUNK_BYTES * 4
+        while read_pos > 0 and newline_count <= n and total_read < max_scan_bytes:
+            read_size = min(block_size, read_pos, max_scan_bytes - total_read)
             read_pos -= read_size
             f.seek(read_pos)
-            data = f.read(read_size) + data
-            lines = data.splitlines()
+            chunk = f.read(read_size)
+            chunks.append(chunk)
+            total_read += len(chunk)
+            newline_count += chunk.count(b'\n')
 
+        data = b''.join(reversed(chunks))
+        lines = data.splitlines()
         return [line.decode('utf-8', errors='replace') for line in lines[-n:]], consumed_offset, observed_size, file_id
 
 
@@ -1107,23 +1147,32 @@ async def websocket_logs(request):
     # 监控文件变化并发送新内容
     try:
         while True:
-            try:
-                # 使用带超时的接收消息，可以检测客户端是否发送关闭请求
-                msg = await asyncio.wait_for(ws.receive(), timeout=0.5)
+            poll_deadline = time.monotonic() + 0.5
+            should_exit = False
+            while True:
+                remaining = poll_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    # 使用带超时的接收消息，可以检测客户端是否发送关闭请求
+                    msg = await asyncio.wait_for(ws.receive(), timeout=remaining)
 
-                # 如果客户端发送关闭请求，正常响应并退出循环
-                if msg.type == web.WSMsgType.CLOSE:
-                    await ws.close()
+                    # 如果客户端发送关闭请求，正常响应并退出循环
+                    if msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.CLOSED):
+                        if not ws.closed:
+                            await ws.close()
+                        should_exit = True
+                        break
+                    elif msg.type == web.WSMsgType.ERROR:
+                        logger.error(f"WebSocket连接错误: {ws.exception()}")
+                        should_exit = True
+                        break
+                except asyncio.TimeoutError:
+                    # 超时只是表示客户端没有发送消息，不是错误
                     break
-                elif msg.type == web.WSMsgType.ERROR:
-                    logger.error(f"WebSocket连接错误: {ws.exception()}")
-                    break
-            except asyncio.TimeoutError:
-                # 超时只是表示客户端没有发送消息，不是错误
-                pass
 
             # 检查连接是否关闭
-            if ws.closed:
+            if should_exit or ws.closed:
                 logger.debug("WebSocket连接已关闭")
                 break
 
@@ -1199,9 +1248,12 @@ async def websocket_logs(request):
                 for line in lines_to_send:
                     await ws.send_str(line)
     except Exception as e:
+        logger.exception(f"websocket_logs错误: {str(e)}")
         if not ws.closed:
-            await ws.send_str(f"监控日志文件错误: {str(e)}")
-            logger.exception(f"websocket_logs错误: {str(e)}")
+            try:
+                await ws.send_str(f"监控日志文件错误: {str(e)}")
+            except Exception:
+                pass
     finally:
         # 确保在所有情况下连接都被正确关闭
         if not ws.closed:
@@ -1328,8 +1380,8 @@ def setup_middlewares(app):
         if request.path.startswith('/static/'):
             filename = request.match_info.get('filename')
             if filename:
-                extension = '.' + filename.split('.')[-1]
-                if extension not in allowed_extensions:
+                _, extension = os.path.splitext(filename)
+                if extension.lower() not in allowed_extensions:
                     return web.HTTPForbidden(reason="File type not allowed")
         return await handler(request)
 

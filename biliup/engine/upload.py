@@ -87,6 +87,7 @@ class UploadBase:
         file_list = []
         # 数据库中保存的文件名, 不含后缀
         save = set()
+        other_save = set()
         with SessionLocal() as db:
             db_files = (
                 db.query(models.FileList.file)
@@ -99,18 +100,30 @@ class UploadBase:
                 for (file_name,) in db_files
                 if file_name
             }
+            other_db_files = (
+                db.query(models.FileList.file)
+                .join(models.StreamerInfo, models.FileList.streamer_info_id == models.StreamerInfo.id)
+                .filter(models.StreamerInfo.name != index)
+                .all()
+            )
+            other_save = {
+                pathlib.Path(file_name[:-5] if file_name.endswith('.part') else file_name).stem
+                for (file_name,) in other_db_files
+                if file_name
+            } - save
         for file_name in os.listdir('.'):
             base_name = file_name[:-5] if file_name.endswith('.part') else file_name
             file_stem = pathlib.Path(base_name).stem
-            if (index in file_name or file_stem in save) and os.path.isfile(file_name):
+            if (file_stem in save or (index in file_name and file_stem not in other_save)) and os.path.isfile(file_name):
                 file_list.append(file_name)
         if len(file_list) == 0:
             return []
 
         file_list = sorted(file_list, key=lambda x: get_file_create_timestamp(x))
 
-        # 正在上传的文件列表
-        upload_filename: list = event_manager.context['upload_filename']
+        # 正在上传的文件列表（加锁快照避免并发遍历竞态）
+        with NamedLock('upload_filename'):
+            upload_filename = set(event_manager.context.get('upload_filename', []))
 
         results = []
         skipped_part_names = set()

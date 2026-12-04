@@ -39,24 +39,32 @@ def upload(data, target_files=None):
     """
     try:
         index = data['name']
-        context = {**config, **config['streamers'][index]}
+        streamer_cfg = config['streamers'][index]
+        context = {
+            **config,
+            **{
+                k: v
+                for k, v in streamer_cfg.items()
+                if v is not None and not (v == '' and k in _INHERIT_IF_EMPTY_KEYS)
+            },
+        }
         platform = context.get("uploader") if context.get("uploader") else "bili_web"
         cls = Plugin.upload_plugins.get(platform)
         if cls is None:
             logger.error(f"No such uploader: {platform}")
             raise RuntimeError(f"No such uploader: {platform}")
         data, context = fmt_title_and_desc(data)
-        data['dolby'] = config.get('dolby', 0)
-        data['hires'] = config.get('hires', 0)
-        data['no_reprint'] = config.get('no_reprint', 0)
-        data['extra_fields'] = json.dumps(merge_dict(context.get('extra_fields', {}), {"is_only_self": context.get('is_only_self', 0)}))
+        data['dolby'] = context.get('dolby') or 0
+        data['hires'] = context.get('hires') or 0
+        data['no_reprint'] = context.get('no_reprint') or 0
+        data['extra_fields'] = json.dumps(merge_dict(context.get('extra_fields', {}), {"is_only_self": context.get('is_only_self') or 0}))
 
-        data['charging_pay'] = config.get('charging_pay', 0)
+        data['charging_pay'] = context.get('charging_pay') or 0
         sig = inspect.signature(cls)
         kwargs = {}
         for k in sig.parameters:
             v = context.get(k)
-            if v:
+            if v is not None and not (v == '' and k in _INHERIT_IF_EMPTY_KEYS):
                 kwargs[k] = v
         uploader_instance = cls(index, data, **kwargs)
         if target_files is not None:
@@ -144,13 +152,14 @@ def biliup_uploader(filelist, data):
 def fmt_title_and_desc_m(data):
     index = data['name']
     context = {**data}
-    streamer = data.get('streamer', index)
-    date = data.get("date", time.localtime())
-    title = data.get('title', index)
+    streamer = data.get('streamer') or index
+    date = data.get("date") or time.localtime()
+    title_tpl = context.get('title') or f'%Y.%m.%d{index}'
+    live_title = data.get('room_title') or streamer
     url = data.get('url')
-    data["format_title"] = custom_fmtstr(context.get('title') or f'%Y.%m.%d{index}', date, title, streamer, url)
+    data["format_title"] = custom_fmtstr(title_tpl, date, live_title, streamer, url)
     if context.get('description'):
-        context['description'] = custom_fmtstr(context.get('description'), date, title, streamer, url)
+        context['description'] = custom_fmtstr(context.get('description'), date, live_title, streamer, url)
     return data, context
 
 
@@ -169,7 +178,14 @@ def fmt_title_and_desc(data):
     :return: {name,url,date,format_title}
     """
     index = data['name']
-    context = {**config, **config['streamers'][index]}
+    context = {
+        **config,
+        **{
+            k: v
+            for k, v in config['streamers'][index].items()
+            if v is not None and not (v == '' and k in _INHERIT_IF_EMPTY_KEYS)
+        },
+    }
     user_format_string = context.get('title') or f'%Y.%m.%d{index}'
     live_stream_title = data.get('title') or index
     streamer_name = data.get('streamer') or index

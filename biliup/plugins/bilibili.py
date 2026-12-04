@@ -200,14 +200,23 @@ class Bililive(DownloadBase):
         last_time = state['last_time']
 
         if last_time > 0:
-            if (current_time - last_time) >= 600:
+            heal_window = 600
+            if isinstance(self.segment_time, str) and ':' in self.segment_time:
+                try:
+                    h, m, s = map(int, self.segment_time.strip().split(':'))
+                    seg_sec = h * 3600 + m * 60 + s
+                    if 0 < seg_sec < heal_window:
+                        heal_window = max(60, seg_sec - 30)
+                except (ValueError, TypeError):
+                    pass
+            if (current_time - last_time) >= heal_window:
                 if state['level'] != 0:
-                    logger.info(f"{self.plugin_msg}: 录制已稳定超过10分钟，网络自愈，惩罚等级重置为 Level 0 (正常模式)")
+                    logger.info(f"{self.plugin_msg}: 录制已稳定超过自愈窗口({heal_window}s)，网络自愈，惩罚等级重置为 Level 0 (正常模式)")
                 state['level'] = 0
             else:
                 if state['level'] == 0:
                     state['level'] = 1
-                    logger.warning(f"{self.plugin_msg}: 距离上次拉流不足10分钟即断开！升级至 Level 1 惩罚期，优先使用回退 API。")
+                    logger.warning(f"{self.plugin_msg}: 距离上次拉流不足{heal_window}秒即断开！升级至 Level 1 惩罚期，优先使用回退 API。")
                 elif state['level'] == 1:
                     state['level'] = 2
                     logger.warning(f"{self.plugin_msg}: 连回退 API 也出现快速断流！升级至 Level 2 探测期，强制换回官方 API 以打破死锁。")
@@ -432,25 +441,34 @@ class Bililive(DownloadBase):
             if not play_info or check_areablock(play_info):
                 # logger.error(f"{self.plugin_msg}: {api} 返回内容错误: {play_info}")
                 continue
-            streams = play_info['playurl_info']['playurl']['stream']
+            streams = (play_info.get('playurl_info') or {}).get('playurl', {}).get('stream') or []
+            if not streams:
+                continue
             if protocol == 'hls_fmp4':
                 if self.bili_anonymous_origin:
-                    if special_type in play_info['all_special_types'] and not self.__login_mid:
-                        logger.warn(f"{self.plugin_msg}: 特殊直播{special_type}")
+                    if special_type in play_info.get('all_special_types', []) and not self.__login_mid:
+                        logger.warning(f"{self.plugin_msg}: 特殊直播{special_type}")
                     else:
                         stream_urls = await self.get_master_m3u8(api)
                         if stream_urls:
                             break
                 # 处理 API 信息
                 stream = streams[1] if len(streams) > 1 else streams[0]
-                for format in stream['format']:
-                    if format['format_name'] == 'fmp4':
-                        stream_urls = self.parse_stream_url(format['codec'][0])
+                for fmt in stream.get('format') or []:
+                    if fmt.get('format_name') == 'fmp4':
+                        codecs = fmt.get('codec') or []
+                        if not codecs:
+                            continue
+                        stream_urls = self.parse_stream_url(codecs[0])
                         # fmp4 可能没有原画
                         if qn in {10000, 25000} and qn not in stream_urls.keys():
                             stream_urls = {}
             else:
-                stream_urls = self.parse_stream_url(streams[0]['format'][0]['codec'][0])
+                formats = streams[0].get('format') or []
+                codecs = formats[0].get('codec') or [] if formats else []
+                if not codecs:
+                    continue
+                stream_urls = self.parse_stream_url(codecs[0])
             if stream_urls:
                 break
         # 空字典照常返回，重试交给上层方法处理
@@ -532,20 +550,23 @@ class Bililive(DownloadBase):
         elif isinstance(args[0], dict):
             streams = {}
             current_qn = args[0]['current_qn']
-            streams.setdefault(current_qn, {})
             base_url = args[0]['base_url']
-            for info in args[0]['url_info']:
-                cdn_name = match1(info['extra'], r'cdn=([^&]+)')
+            cdn_map = {}
+            for idx, info in enumerate(args[0].get('url_info') or []):
+                extra = info.get('extra', '')
+                cdn_name = match1(extra, r'cdn=([^&]+)') or f'cdn_{idx}'
                 stream_url = {
                     'host': info['host'],
                     'base_url': base_url,
-                    'extra': info['extra']
+                    'extra': extra
                 }
-                streams[current_qn].setdefault(cdn_name, {
+                cdn_map.setdefault(cdn_name, {
                     'url': stream_url,
                     'stream_name': match1(base_url, STREAM_NAME_REGEXP),
-                    'suffix': match1(info['extra'], suffix_regexp)
+                    'suffix': match1(extra, suffix_regexp)
                 })
+            if cdn_map:
+                streams[current_qn] = cdn_map
             return streams
 
 

@@ -1,11 +1,12 @@
 'use client'
 import React, { useEffect } from 'react'
 import styles from '../../styles/dashboard.module.scss'
-import { Form, Select, Space, useFormApi } from '@douyinfe/semi-ui'
+import { Form, Select, Space, useFormState } from '@douyinfe/semi-ui'
 import { IconUpload, IconDownload } from '@douyinfe/semi-icons'
 
 const Global: React.FC = () => {
-  const formApi = useFormApi()
+  const formState = useFormState()
+  const isSyncDownloader = formState.values?.downloader === 'sync-downloader'
 
   return (
     <>
@@ -63,7 +64,7 @@ const Global: React.FC = () => {
           <Select.Option value="ytarchive">ytarchive（仅适用于 Youtube Live）</Select.Option>
           <Select.Option value="mesio">mesio（FLV/HLS 实时时间戳修复，需自行安装 mesio）</Select.Option>
         </Form.Select>
-        {formApi.getValue('downloader') === 'sync-downloader' ? (
+        {isSyncDownloader ? (
           <>
             <Form.Input
               field="sync_save_dir"
@@ -75,7 +76,7 @@ const Global: React.FC = () => {
                 padding: 0,
               }}
               showClear={true}
-              disabled={formApi.getValue('downloader') === 'sync-downloader' ? false : true}
+              disabled={!isSyncDownloader}
               rules={[
                 {
                   pattern: /^[^*|?"<>]*$/,
@@ -354,24 +355,6 @@ const Global: React.FC = () => {
           <Form.Select.Option value="app">安卓APP（app）</Form.Select.Option>
           <Form.Select.Option value="b-cut-android">BCut安卓APP（b-cut-android）</Form.Select.Option>
           <Form.Select.Option value="web">网页（web）</Form.Select.Option>
-        </Form.Select>
-        <Form.Select
-          field="uploader"
-          label="上传插件（uploader）"
-          extraText="全局默认上传插件选择。"
-          placeholder="biliup-rs"
-          noLabel={true}
-          style={{ width: '100%', display: 'none' }}
-          fieldStyle={{
-            alignSelf: 'stretch',
-            padding: 0,
-          }}
-          showClear={true}
-          initValue="Noop"
-        >
-          <Form.Select.Option value="bili_web">bili_web</Form.Select.Option>
-          <Form.Select.Option value="biliup-rs">biliup-rs</Form.Select.Option>
-          <Form.Select.Option value="Noop">Noop（即不上传，但会执行后处理）</Form.Select.Option>
         </Form.Select>
         <Form.Select
           field="lines"

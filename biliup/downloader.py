@@ -13,12 +13,13 @@ def download(fname, url, **kwargs):
     for plugin in Plugin.download_plugins:
         if re.match(plugin.VALID_URL_BASE, url):
             pg = plugin(fname, url)
-            for k in pg.__dict__:
-                if kwargs.get(k) is not None:
-                    pg.__dict__[k] = kwargs.get(k)
+            break
     if not pg:
         pg = general.__plugin__(fname, url)
         logger.warning(f'Not found plugin for {fname} -> {url} This may cause problems')
+    for k in pg.__dict__:
+        if kwargs.get(k) is not None:
+            pg.__dict__[k] = kwargs.get(k)
     if override:
         if pg.__class__ in Plugin.download_plugins:
             # 单独适配的plugin允许全覆写

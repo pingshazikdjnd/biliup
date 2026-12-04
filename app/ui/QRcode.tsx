@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { fetcher, sendRequest, proxy } from '@/app/lib/api-streamer'
 import { QRCodeSVG } from 'qrcode.react'
 import { Notification, Spin, Typography } from '@douyinfe/semi-ui'
@@ -9,6 +9,9 @@ type QrcodeProps = {
 
 const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
   const [url, setUrl] = useState('')
+  const onSuccessRef = useRef(onSuccess)
+  onSuccessRef.current = onSuccess
+
   useEffect(() => {
     // Create an instance.
     const controller = new AbortController()
@@ -18,9 +21,9 @@ const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
       console.log('aborted!')
     })
       ; (async () => {
-        let qrData = await fetcher('/v1/get_qrcode', undefined)
+        let qrData = await fetcher('/v1/get_qrcode', { signal })
+        if (signal.aborted) return
         setUrl(qrData['data']['url'])
-        console.log(qrData['data']['url'])
         let res = await proxy('/v1/login_by_qrcode', {
           method: 'POST',
           headers: {
@@ -29,19 +32,28 @@ const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
           body: JSON.stringify(qrData),
           signal: signal,
         })
+        if (signal.aborted) return
         if (!(res.status >= 200 && res.status < 300)) {
           throw new Error(await res.text())
         }
         const data = await res.json()
+        if (signal.aborted) return
         if (!res.ok) {
           throw new Error(data.message)
         }
-        onSuccess(data['filename'])
+        onSuccessRef.current(data['filename'])
       })().catch(e => {
+        if (signal.aborted || e?.name === 'AbortError' || e === 'qrcode exit') {
+          return
+        }
         console.log(e)
         Notification.error({
           title: 'QRcode',
-          content: <Typography.Paragraph style={{ maxWidth: 450 }}>{e.message}</Typography.Paragraph>,
+          content: (
+            <Typography.Paragraph style={{ maxWidth: 450 }}>
+              {e?.message || String(e || '扫码登录失败')}
+            </Typography.Paragraph>
+          ),
           style: { width: 'min-content' },
         })
       })
@@ -49,7 +61,7 @@ const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
     return () => {
       controller.abort('qrcode exit')
     }
-  }, [onSuccess])
+  }, [])
   if (url === '') {
     return <Spin />
   }
